@@ -5,11 +5,37 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner label (switch if a pool is congested)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-14
 
 jobs:
-  build-and-test:
-    name: Test (Rust + LrcCore) & Build Unsigned iOS IPA
-    runs-on: macos-15
+  test-rust-linux:
+    name: Fast Unit Tests (Rust TagEngine on Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Native/TagEngineRust
+
+      - name: Run Rust TagEngine unit tests
+        working-directory: Native/TagEngineRust
+        run: cargo test -- --nocapture
+
+  build-and-test-ios:
+    name: Build TagEngine XCFramework, Test LrcCore & Package Unsigned IPA
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

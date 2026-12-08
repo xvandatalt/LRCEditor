@@ -93,15 +93,18 @@ fn read_field(tag: &Tag, key: &ItemKey) -> String {
 }
 
 fn read_year(tag: &Tag) -> String {
+    if let Some(d) = tag.get_string(&ItemKey::RecordingDate) {
+        if !d.trim().is_empty() {
+            return d.to_owned();
+        }
+    }
     if let Some(y) = tag.get_string(&ItemKey::Year) {
         if !y.trim().is_empty() {
             return y.to_owned();
         }
     }
-    if let Some(d) = tag.get_string(&ItemKey::RecordingDate) {
-        if !d.trim().is_empty() {
-            return d.to_owned();
-        }
+    if let Some(y) = tag.year() {
+        return y.to_string();
     }
     String::new()
 }
@@ -143,11 +146,16 @@ fn apply_multiline_field(tag: &mut Tag, key: ItemKey, patch: &Option<String>) {
 
 fn apply_year_field(tag: &mut Tag, patch: &Option<String>) {
     if let Some(val) = patch {
+        tag.remove_year();
         tag.remove_key(&ItemKey::Year);
         tag.remove_key(&ItemKey::RecordingDate);
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            tag.insert_text(ItemKey::Year, trimmed.to_owned());
+            if let Ok(year_num) = trimmed.parse::<u32>() {
+                tag.set_year(year_num);
+            } else {
+                tag.insert_text(ItemKey::RecordingDate, trimmed.to_owned());
+            }
         }
     }
 }

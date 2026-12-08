@@ -39,219 +39,203 @@ struct TagEditorRootView: View {
     @State private var isShowingDiscardConfirm = false
     @State private var isShowingTrackListSheet = false
 
+    private var navigationTitleText: String {
+        if tagVM.isEmpty {
+            return "Tag & LRC Editor"
+        }
+        return tagVM.isBatchMode ? "Sửa \(tagVM.tracks.count) bài hát" : "Chỉnh sửa Tag"
+    }
+
     var body: some View {
         NavigationView {
-            ZStack {
-                Group {
-                    if tagVM.isEmpty {
-                        welcomeView
-                    } else {
-                        editorFormView
+            mainContentStack
+                .navigationTitle(navigationTitleText)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItemGroup(placement: .navigationBarLeading) {
+                        leadingToolbarItems
+                    }
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        trailingToolbarItems
                     }
                 }
-
-                if tagVM.isBusy {
-                    busyOverlay
+                .background(fileImporterHostViews)
+                .background(modalSheetHostViews)
+                .background(modalCoverHostViews)
+                .background(readOnlyExporterHostView)
+                .confirmationDialog(
+                    "Bạn có thay đổi chưa lưu",
+                    isPresented: $isShowingDiscardConfirm,
+                    titleVisibility: .visible
+                ) {
+                    discardConfirmButtons
+                } message: {
+                    Text("Nếu rời khỏi bây giờ, các chỉnh sửa tag và lời nhúng chưa lưu sẽ bị mất.")
                 }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var mainContentStack: some View {
+        ZStack {
+            if tagVM.isEmpty {
+                welcomeView
+            } else {
+                editorFormView
             }
-            .navigationTitle(tagVM.isEmpty ? "Tag & LRC Editor" : (tagVM.isBatchMode ? "Sửa \(tagVM.tracks.count) bài hát" : "Chỉnh sửa Tag"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarLeading) {
-                    if !tagVM.isEmpty {
-                        Menu {
-                            Button {
-                                requestOrPerform(.openAudioPicker)
-                            } label: {
-                                Label("Mở tệp nhạc khác...", systemImage: "folder")
-                            }
 
-                            if tagVM.isBatchMode {
-                                Button {
-                                    isShowingTrackListSheet = true
-                                } label: {
-                                    Label("Xem danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
-                                }
-                            }
-
-                            Button {
-                                isShowingStandaloneLrc = true
-                            } label: {
-                                Label("Mở trình sửa tệp .LRC rời", systemImage: "doc.text")
-                            }
-
-                            Divider()
-
-                            Button {
-                                tagVM.revertAllChanges()
-                            } label: {
-                                Label("Hoàn tác tất cả thay đổi", systemImage: "arrow.uturn.backward")
-                            }
-                            .disabled(!tagVM.hasUnsavedChanges)
-
-                            Button(role: .destructive) {
-                                requestOrPerform(.closeTracks)
-                            } label: {
-                                Label("Đóng tệp hiện tại", systemImage: "xmark.circle")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                    }
-                }
-
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    if !tagVM.isEmpty {
-                        Button {
-                            Task {
-                                await tagVM.saveAllChanges(audioPlayer: audioPlayer)
-                            }
-                        } label: {
-                            Text("Lưu")
-                                .font(.body.weight(.semibold))
-                        }
-                        .disabled(!tagVM.hasUnsavedChanges || tagVM.isBusy)
-                    } else {
-                        Button {
-                            isShowingStandaloneLrc = true
-                        } label: {
-                            Label("LRC rời", systemImage: "doc.text")
-                        }
-                    }
-                }
+            if tagVM.isBusy {
+                busyOverlay
             }
-            // Dedicated background hosts so both .fileImporter modifiers coexist reliably on iOS 15+
-            .background(
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isShowingAudioImporter,
-                        allowedContentTypes: UTType.supportedAudioTypes,
-                        allowsMultipleSelection: true
-                    ) { result in
-                        switch result {
-                        case .success(let urls):
-                            guard !urls.isEmpty else { return }
-                            Task {
-                                await tagVM.loadTracks(urls: urls)
-                            }
-                        case .failure(let error):
-                            tagVM.errorBanner = "Không thể chọn tệp nhạc: \(error.localizedDescription)"
+        }
+    }
+
+    @ViewBuilder
+    private var leadingToolbarItems: some View {
+        if !tagVM.isEmpty {
+            Menu {
+                Button {
+                    requestOrPerform(.openAudioPicker)
+                } label: {
+                    Label("Mở tệp nhạc khác...", systemImage: "folder")
+                }
+
+                if tagVM.isBatchMode {
+                    Button {
+                        isShowingTrackListSheet = true
+                    } label: {
+                        Label("Xem danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
+                    }
+                }
+
+                Button {
+                    isShowingStandaloneLrc = true
+                } label: {
+                    Label("Mở trình sửa tệp .LRC rời", systemImage: "doc.text")
+                }
+
+                Divider()
+
+                Button {
+                    tagVM.revertAllChanges()
+                } label: {
+                    Label("Hoàn tác tất cả thay đổi", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!tagVM.hasUnsavedChanges)
+
+                Button(role: .destructive) {
+                    requestOrPerform(.closeTracks)
+                } label: {
+                    Label("Đóng tệp hiện tại", systemImage: "xmark.circle")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingToolbarItems: some View {
+        if !tagVM.isEmpty {
+            Button {
+                Task {
+                    await tagVM.saveAllChanges(audioPlayer: audioPlayer)
+                }
+            } label: {
+                Text("Lưu")
+                    .font(.body.weight(.semibold))
+            }
+            .disabled(!tagVM.hasUnsavedChanges || tagVM.isBusy)
+        } else {
+            Button {
+                isShowingStandaloneLrc = true
+            } label: {
+                Label("LRC rời", systemImage: "doc.text")
+            }
+        }
+    }
+
+    private var fileImporterHostViews: some View {
+        ZStack {
+            Color.clear
+                .fileImporter(
+                    isPresented: $isShowingAudioImporter,
+                    allowedContentTypes: UTType.supportedAudioTypes,
+                    allowsMultipleSelection: true
+                ) { result in
+                    handleAudioImportResult(result)
+                }
+
+            Color.clear
+                .fileImporter(
+                    isPresented: $isShowingImageFileImporter,
+                    allowedContentTypes: [.image],
+                    allowsMultipleSelection: false
+                ) { result in
+                    handleImageImportResult(result)
+                }
+        }
+    }
+
+    private var modalSheetHostViews: some View {
+        ZStack {
+            Color.clear
+                .sheet(isPresented: $isShowingPhotoLibrary) {
+                    PhotoLibraryPicker(
+                        onPickedData: { data in
+                            tagVM.setPickedArtwork(imageData: data)
+                        },
+                        onPickedImage: { image in
+                            tagVM.setPickedArtwork(image: image)
+                        },
+                        onCancel: {}
+                    )
+                }
+
+            Color.clear
+                .sheet(isPresented: $isShowingTrackListSheet) {
+                    batchTrackListSheet
+                }
+        }
+    }
+
+    private var modalCoverHostViews: some View {
+        ZStack {
+            Color.clear
+                .fullScreenCover(isPresented: $isShowingEmbeddedLrcEditor) {
+                    EditorRootView(
+                        viewModel: embeddedLrcVM,
+                        audioPlayer: audioPlayer,
+                        embeddedTrackName: tagVM.isBatchMode
+                            ? "\(tagVM.tracks.count) bài hát (mẫu: \(tagVM.primaryTrack?.fileName ?? ""))"
+                            : tagVM.primaryTrack?.fileName,
+                        onApplyEmbeddedLyrics: { updatedLyrics in
+                            tagVM.applyLyricsFromEditor(updatedLyrics)
+                            isShowingEmbeddedLrcEditor = false
+                        },
+                        onDismiss: {
+                            isShowingEmbeddedLrcEditor = false
                         }
-                    }
-            )
-            .background(
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isShowingImageFileImporter,
-                        allowedContentTypes: [.image],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        switch result {
-                        case .success(let urls):
-                            guard let url = urls.first else { return }
-                            let accessed = url.startAccessingSecurityScopedResource()
-                            defer {
-                                if accessed { url.stopAccessingSecurityScopedResource() }
-                            }
-                            if let data = try? Data(contentsOf: url) {
-                                tagVM.setPickedArtwork(imageData: data)
-                            } else {
-                                tagVM.errorBanner = "Không thể đọc tệp ảnh đã chọn."
-                            }
-                        case .failure(let error):
-                            tagVM.errorBanner = "Không thể chọn tệp ảnh: \(error.localizedDescription)"
+                    )
+                }
+
+            Color.clear
+                .fullScreenCover(isPresented: $isShowingStandaloneLrc) {
+                    EditorRootView(
+                        viewModel: standaloneLrcVM,
+                        audioPlayer: audioPlayer,
+                        embeddedTrackName: nil,
+                        onApplyEmbeddedLyrics: nil,
+                        onDismiss: {
+                            isShowingStandaloneLrc = false
                         }
-                    }
-            )
-            // Photo Library Picker (PHPickerViewController, iOS 14/15+)
-            .background(
-                Color.clear
-                    .sheet(isPresented: $isShowingPhotoLibrary) {
-                        PhotoLibraryPicker(
-                            onPickedData: { data in
-                                tagVM.setPickedArtwork(imageData: data)
-                            },
-                            onPickedImage: { image in
-                                tagVM.setPickedArtwork(image: image)
-                            },
-                            onCancel: {}
-                        )
-                    }
-            )
-            // Batch track list sheet
-            .background(
-                Color.clear
-                    .sheet(isPresented: $isShowingTrackListSheet) {
-                        NavigationView {
-                            List(tagVM.tracks) { track in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(track.originalTags.title.isEmpty ? track.fileName : track.originalTags.title)
-                                        .font(.subheadline.weight(.medium))
-                                    HStack(spacing: 8) {
-                                        Text(track.fileName)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        Spacer()
-                                        Text(track.formatName)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color(.tertiarySystemFill))
-                                            .cornerRadius(4)
-                                    }
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                            .navigationTitle("Danh sách bài hát (\(tagVM.tracks.count))")
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbar {
-                                ToolbarItem(placement: .navigationBarTrailing) {
-                                    Button("Xong") {
-                                        isShowingTrackListSheet = false
-                                    }
-                                }
-                            }
-                        }
-                        .navigationViewStyle(.stack)
-                    }
-            )
-            // On-demand Embedded LRC Editor
-            .background(
-                Color.clear
-                    .fullScreenCover(isPresented: $isShowingEmbeddedLrcEditor) {
-                        EditorRootView(
-                            viewModel: embeddedLrcVM,
-                            audioPlayer: audioPlayer,
-                            embeddedTrackName: tagVM.isBatchMode
-                                ? "\(tagVM.tracks.count) bài hát (mẫu: \(tagVM.primaryTrack?.fileName ?? ""))"
-                                : tagVM.primaryTrack?.fileName,
-                            onApplyEmbeddedLyrics: { updatedLyrics in
-                                tagVM.applyLyricsFromEditor(updatedLyrics)
-                                isShowingEmbeddedLrcEditor = false
-                            },
-                            onDismiss: {
-                                isShowingEmbeddedLrcEditor = false
-                            }
-                        )
-                    }
-            )
-            // On-demand Standalone .LRC File Editor
-            .background(
-                Color.clear
-                    .fullScreenCover(isPresented: $isShowingStandaloneLrc) {
-                        EditorRootView(
-                            viewModel: standaloneLrcVM,
-                            audioPlayer: audioPlayer,
-                            embeddedTrackName: nil,
-                            onApplyEmbeddedLyrics: nil,
-                            onDismiss: {
-                                isShowingStandaloneLrc = false
-                            }
-                        )
-                    }
-            )
-            // Read-only fallback exporter
+                    )
+                }
+        }
+    }
+
+    private var readOnlyExporterHostView: some View {
+        Color.clear
             .fileExporter(
                 isPresented: Binding(
                     get: { tagVM.pendingReadOnlyExport != nil },
@@ -269,36 +253,94 @@ struct TagEditorRootView: View {
                     tagVM.errorBanner = "Lỗi lưu bản sao: \(error.localizedDescription)"
                 }
             }
-            // Unsaved changes confirmation dialog (ports Musicolet's exit dirty-check)
-            .confirmationDialog(
-                "Bạn có thay đổi chưa lưu",
-                isPresented: $isShowingDiscardConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Lưu thay đổi") {
-                    let action = pendingDiscardAction
-                    pendingDiscardAction = nil
-                    Task {
-                        await tagVM.saveAllChanges(audioPlayer: audioPlayer)
-                        if !tagVM.hasUnsavedChanges, let action {
-                            performDiscardAction(action)
-                        }
+    }
+
+    private var batchTrackListSheet: some View {
+        NavigationView {
+            List(tagVM.tracks) { track in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.originalTags.title.isEmpty ? track.fileName : track.originalTags.title)
+                        .font(.subheadline.weight(.medium))
+                    HStack(spacing: 8) {
+                        Text(track.fileName)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Text(track.formatName)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(.tertiarySystemFill))
+                            .cornerRadius(4)
+                    }
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+            .navigationTitle("Danh sách bài hát (\(tagVM.tracks.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") {
+                        isShowingTrackListSheet = false
                     }
                 }
-                Button("Bỏ qua thay đổi", role: .destructive) {
-                    if let action = pendingDiscardAction {
-                        pendingDiscardAction = nil
-                        performDiscardAction(action)
-                    }
-                }
-                Button("Ở lại", role: .cancel) {
-                    pendingDiscardAction = nil
-                }
-            } message: {
-                Text("Nếu rời khỏi bây giờ, các chỉnh sửa tag và lời nhúng chưa lưu sẽ bị mất.")
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    @ViewBuilder
+    private var discardConfirmButtons: some View {
+        Button("Lưu thay đổi") {
+            let action = pendingDiscardAction
+            pendingDiscardAction = nil
+            Task {
+                await tagVM.saveAllChanges(audioPlayer: audioPlayer)
+                if !tagVM.hasUnsavedChanges, let action {
+                    performDiscardAction(action)
+                }
+            }
+        }
+        Button("Bỏ qua thay đổi", role: .destructive) {
+            if let action = pendingDiscardAction {
+                pendingDiscardAction = nil
+                performDiscardAction(action)
+            }
+        }
+        Button("Ở lại", role: .cancel) {
+            pendingDiscardAction = nil
+        }
+    }
+
+    private func handleAudioImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            Task {
+                await tagVM.loadTracks(urls: urls)
+            }
+        case .failure(let error):
+            tagVM.errorBanner = "Không thể chọn tệp nhạc: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleImageImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            if let data = try? Data(contentsOf: url) {
+                tagVM.setPickedArtwork(imageData: data)
+            } else {
+                tagVM.errorBanner = "Không thể đọc tệp ảnh đã chọn."
+            }
+        case .failure(let error):
+            tagVM.errorBanner = "Không thể chọn tệp ảnh: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Welcome / Empty Screen
@@ -481,7 +523,7 @@ struct TagEditorRootView: View {
                                 .foregroundColor(.accentColor)
                                 .cornerRadius(4)
                             if track.durationMs > 0 {
-                                Text(LrcTimeCodec.formatTime(track.durationMs, isHourLong: track.durationMs >= LrcTimeCodec.hourThresholdMs, twoDigitMinutes: true))
+                                Text(LrcTimeCodec.formatTime(ms: track.durationMs, isHourLong: track.durationMs >= LrcTimeCodec.hourThresholdMs, twoDigitMinutes: true))
                                     .font(.caption.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
@@ -726,7 +768,7 @@ struct TagEditorRootView: View {
                         .font(.body)
                         .frame(minHeight: 84)
                         .padding(4)
-                        .hideScrollContentBackgroundCompat()
+                        .modifier(HideScrollBackgroundIfAvailable())
                 }
                 .background(Color(.tertiarySystemGroupedBackground))
                 .cornerRadius(9)

@@ -2,25 +2,31 @@ import SwiftUI
 
 @main
 struct LRCEditorApp: App {
-    @StateObject private var viewModel = LrcEditorViewModel()
+    @StateObject private var tagViewModel = TagEditorViewModel()
+    @StateObject private var standaloneLrcViewModel = LrcEditorViewModel(persistDraftToDefaults: true)
     @StateObject private var audioPlayer = AudioPlayerController()
+    @State private var isShowingStandaloneLrc = false
 
     var body: some Scene {
         WindowGroup {
-            EditorRootView(viewModel: viewModel, audioPlayer: audioPlayer)
-                .onOpenURL { url in
-                    let ext = url.pathExtension.lowercased()
-                    if ext == "lrc" || ext == "txt" {
-                        viewModel.importLyricsFile(from: url)
-                    } else {
-                        Task {
-                            await audioPlayer.loadAudio(from: url)
-                            if let track = audioPlayer.trackInfo {
-                                viewModel.prefillMetadataIfEmpty(from: track)
-                            }
-                        }
+            TagEditorRootView(
+                tagVM: tagViewModel,
+                standaloneLrcVM: standaloneLrcViewModel,
+                audioPlayer: audioPlayer,
+                isShowingStandaloneLrc: $isShowingStandaloneLrc
+            )
+            .onOpenURL { url in
+                let ext = url.pathExtension.lowercased()
+                if ext == "lrc" || ext == "txt" {
+                    standaloneLrcViewModel.importLyricsFile(from: url)
+                    isShowingStandaloneLrc = true
+                } else {
+                    isShowingStandaloneLrc = false
+                    Task {
+                        await tagViewModel.loadTracks(urls: [url])
                     }
                 }
+            }
         }
     }
 }

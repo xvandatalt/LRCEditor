@@ -56,6 +56,8 @@ final class LrcEditorViewModel: ObservableObject {
     @Published var isABSelectionMode: Bool = false
     @Published var selectedPreviewIndices: Set<Int> = []
 
+    private let persistDraftToDefaults: Bool
+
     private enum Keys {
         static let draftText = "lrc_editor_draft_text"
         static let reactionComp = "lrc_editor_reaction_comp_ms"
@@ -64,7 +66,8 @@ final class LrcEditorViewModel: ObservableObject {
         static let twoDigitMin = "lrc_editor_two_digit_min"
     }
 
-    init() {
+    init(persistDraftToDefaults: Bool = true) {
+        self.persistDraftToDefaults = persistDraftToDefaults
         let defaults = UserDefaults.standard
         let savedReaction = defaults.object(forKey: Keys.reactionComp) as? Int ?? 250
         self.reactionCompensationMs = Int64(max(0, min(savedReaction, 1000)))
@@ -73,8 +76,28 @@ final class LrcEditorViewModel: ObservableObject {
         self.includeMetadataOnExport = defaults.object(forKey: Keys.includeMeta) as? Bool ?? true
         self.twoDigitMinutesOnExport = defaults.object(forKey: Keys.twoDigitMin) as? Bool ?? true
 
-        if let draft = defaults.string(forKey: Keys.draftText), !draft.isEmpty {
+        if persistDraftToDefaults, let draft = defaults.string(forKey: Keys.draftText), !draft.isEmpty {
             loadRawLyricsText(draft, fileName: nil, autoSelectMode: true)
+        }
+    }
+
+    /// Loads embedded lyrics handed off from Tag Editor (`Tag2Activity` -> `LyricsEditActivity` flow).
+    func loadEmbeddedLyrics(
+        _ text: String,
+        trackTitle: String?,
+        artist: String?,
+        album: String?,
+        fileName: String?
+    ) {
+        loadRawLyricsText(text, fileName: fileName, autoSelectMode: true)
+        if (metadata.title ?? "").isEmpty, let t = trackTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            metadata.title = t
+        }
+        if (metadata.artist ?? "").isEmpty, let a = artist?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty {
+            metadata.artist = a
+        }
+        if (metadata.album ?? "").isEmpty, let al = album?.trimmingCharacters(in: .whitespacesAndNewlines), !al.isEmpty {
+            metadata.album = al
         }
     }
 
@@ -343,6 +366,7 @@ final class LrcEditorViewModel: ObservableObject {
     }
 
     private func persistDraft() {
+        guard persistDraftToDefaults else { return }
         UserDefaults.standard.set(rawText, forKey: Keys.draftText)
     }
 

@@ -1,53 +1,42 @@
-# LRCEditor (SwiftUI iOS)
+# Tag & LRC Editor (iOS SwiftUI + Rust `lofty`)
 
-Ứng dụng biên tập lời bài hát đồng bộ `.lrc` viết bằng **Swift 5.9 + SwiftUI (iOS 15+)**, port kiến trúc và trải nghiệm UX từ **LRC Editor** & **LyricsView** của Musicolet 6.9, kèm một số cải tiến thực tế.
+Ứng dụng **Audio Tag Editor + Synchronized LRC Lyrics Editor** thuần iOS (**SwiftUI**, **iOS 15.0+**) được thiết kế theo kiến trúc luồng làm việc `Tag2Activity` → `LyricsEditActivity` của Musicolet 6.9.
 
 ## Tính năng chính
-- **3 chế độ đồng bộ mượt mà**:
-  - **Thô (Simple)**: Soạn/dán/sao chép/mở tệp `.lrc` hoặc `.txt` (hỗ trợ tự nhận diện BOM UTF-8, UTF-16LE, UTF-16BE).
-  - **Đồng bộ (Synced)**: Danh sách từng dòng lời với nút **Now** gắn timestamp theo thời điểm phát nhạc, tự trừ độ trễ phản xạ (mặc định `-250ms`, có thể tùy chỉnh `0..600ms`) khi nhạc đang chạy, tự cuộn tới dòng không trống kế tiếp, chạm nội dung hoặc giữ lâu timestamp để mở bảng chỉnh sửa chi tiết (`-`/`+` theo bước lượng tử `250ms` hoặc `1000ms` cho file ≥ 1 giờ, hỗ trợ nhập `\n` để tách dòng).
-  - **Xem trước (Preview)**: Tự gộp các dòng trùng timestamp (lời song ngữ), highlight và tự cuộn dòng đang hát vào giữa màn hình, chạm dòng để tua, hỗ trợ chọn nhiều dòng để đặt vòng lặp **A-B Repeat**.
-- **Trình phát nhạc offline (`AVPlayer`)**: Hỗ trợ MP3, M4A, WAV, FLAC, AIFF qua iOS Files app; có thanh tua (slider), lùi/tiến (mặc định 10s), tốc độ phát `0.5x–2.0x`, giữ sáng màn hình khi đang phát và tự tạm dừng khi mất audio session.
-- **Tiện ích nâng cao**: Undo/Redo, Dịch toàn bộ timestamp (±ms), Sắp xếp theo thời gian, bảo toàn và chỉnh sửa Metadata Header (`[ti:]`, `[ar:]`, `[al:]`, `[au:]`, `[by:]`), tự lưu nháp.
+
+### 1. Màn hình chính — Tag Editor đa định dạng (`TagEditorRootView`)
+- **Đọc & ghi tag thật đa định dạng** bằng engine Rust `lofty` (`Native/TagEngineRust` → `TagEngine.xcframework`): **MP3 (ID3v2), FLAC, M4A/MP4/ALAC, OGG, OPUS, WAV, AIFF**.
+- **11 trường Metadata đầy đủ**: Title, Album, Artist, Album Artist, Composer, Genre, Lyricist, Comment (nhiều dòng), Track No, Disc No, Year.
+- **Chỉnh sửa hàng loạt (Batch Editing)**: chọn nhiều bài cùng lúc — trường có giá trị khác nhau tự để trống (*"Không đổi"*), khi lưu không ghi đè mất tag riêng của từng bài.
+- **Ảnh bìa Album**: đổi ảnh từ Thư viện Ảnh (`PHPickerViewController`, hỗ trợ iOS 15+) hoặc Files, xóa ảnh, hoàn tác; tự động chuẩn hóa EXIF, thu nhỏ tối đa **800×800 px** và nén **JPEG 90%**.
+- **Ghi tệp an toàn trên iOS Sandbox**: kiểm tra dung lượng trống `>= 1.2×` kích thước tệp, ghi trên bản sao tạm rồi thay thế atomic qua `NSFileCoordinator` (tự động đề xuất xuất bản sao qua `.fileExporter` nếu thư mục gốc chỉ đọc).
+
+### 2. Màn hình theo yêu cầu — LRC Editor (`EditorRootView`)
+- Mở trực tiếp từ nút **"Chỉnh sửa Lời bài hát nhúng (LRC)"** trong Tag Editor (tự động nạp lời nhúng + nạp sẵn bài nhạc vào trình phát để gắn timestamp ngay), hoặc mở trình sửa tệp `.lrc` rời độc lập.
+- **3 chế độ**: **Thô (Simple)** · **Đồng bộ (Synced)** · **Xem trước (Preview Karaoke + A-B Repeat)**.
+- **Trình phát âm thanh offline** (`AVPlayer`): tốc độ `0.5×–2.0×`, tua `±skipSeconds`, tự giữ sáng màn hình khi phát, tự dừng khi ghi lại file nhạc.
+- **Bù độ trễ phản xạ mặc định `250 ms`** (tùy chỉnh `0–1000 ms`), dịch toàn bộ mốc thời gian (`-500 / -100 / +100 / +500 ms`), Undo/Redo, hỗ trợ đọc/xuất UTF-8 / UTF-16 BOM.
 
 ## Cấu trúc thư mục
+
 ```text
 LRCEditor/
-├── Packages/LrcCore/           # Swift Package thuần (parse, serialize, BOM, binary search, A-B Repeat + XCTest)
+├── Native/TagEngineRust/      # Rust lofty C-FFI staticlib + unit tests -> TagEngine.xcframework
+├── Packages/LrcCore/          # Swift Package thuần (Parser, TimeCodec, Serializer, LyricsIndex + XCTest)
 ├── App/
-│   ├── LRCEditorApp.swift
-│   ├── Info.plist              # Khai báo UTType .lrc, Files app, Background Audio
-│   ├── Audio/AudioPlayerController.swift
-│   ├── Models/
-│   │   ├── LrcEditorViewModel.swift
-│   │   └── LrcTextDocument.swift
-│   ├── Views/                  # EditorRootView, SimpleLyricsView, SyncedLyricsListView, LineEditSheet, LyricsPreviewView, AudioControlBar, EditorSettingsSheet
-│   └── Resources/Assets.xcassets/
-├── project.yml                 # Cấu hình XcodeGen tự sinh LRCEditor.xcodeproj
-└── .github/workflows/ios-build.yml
+│   ├── LRCEditorApp.swift     # Entry point (TagEditorRootView làm root + onOpenURL audio/lrc)
+│   ├── Tagging/               # AudioTagModels, TagEngineBridge, ArtworkProcessor
+│   ├── Audio/                 # AudioPlayerController (AVPlayer)
+│   ├── Models/                # TagEditorViewModel, LrcEditorViewModel, LrcTextDocument
+│   └── Views/                 # TagEditorRootView, PhotoLibraryPicker, EditorRootView & LRC views
+├── project.yml                # Cấu hình XcodeGen (iOS 15.0+)
+└── .github/workflows/ios-build.yml  # GitHub Actions macos-15: cargo test + xcframework + swift test + unsigned .ipa
 ```
 
-## Build `.ipa` tự động bằng GitHub Actions (từ máy Windows)
-1. Khởi tạo Git repo **ngay bên trong thư mục `LRCEditor/`** và đẩy lên GitHub:
-   ```powershell
-   cd c:\Users\Admin\Documents\REA\LRCEditor
-   git init
-   git add .
-   git commit -m "Initial SwiftUI LRCEditor port"
-   git branch -M main
-   git remote add origin https://github.com/<username>/<repo>.git
-   git push -u origin main
-   ```
-2. Vào tab **Actions** trên GitHub → workflow **iOS Build & Test (SwiftUI)** sẽ tự động:
-   - Chạy toàn bộ unit test của `LrcCore` (`swift test`)
-   - Sinh `LRCEditor.xcodeproj` bằng `XcodeGen`
-   - Kiểm tra compile trên iOS Simulator
-   - Đóng gói và upload file **`LRCEditor-unsigned.ipa`** trong mục **Artifacts**
-3. Tải `LRCEditor-unsigned.ipa` về Windows và cài lên iPhone bằng **Sideloadly**, **AltStore**, hoặc **SideStore**.
+## Build trên GitHub Actions (`macos-15`)
 
-## Mở trực tiếp trên macOS (nếu có Xcode)
-```bash
-brew install xcodegen
-xcodegen generate
-open LRCEditor.xcodeproj
-```
+Mỗi lần push lên `main` hoặc chạy thủ công **Workflow Dispatch** trên GitHub Actions:
+1. Chạy `cargo test` cho `Native/TagEngineRust`.
+2. Biên dịch `TagEngine.xcframework` (iOS device `arm64` + Simulator universal `arm64`/`x86_64`, target iOS 15.0).
+3. Chạy `swift test` cho `Packages/LrcCore`.
+4. Chạy `xcodegen generate`, kiểm tra biên dịch Simulator và đóng gói artifact **`LRCEditor-unsigned.ipa`**.

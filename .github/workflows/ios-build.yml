@@ -1,4 +1,4 @@
-name: iOS Build & Test (SwiftUI)
+name: iOS Build & Test (SwiftUI + Rust TagEngine)
 
 on:
   push:
@@ -7,30 +7,62 @@ on:
   workflow_dispatch:
 
 jobs:
-  test-core:
-    name: Unit Tests (LrcCore)
+  build-and-test:
+    name: Test (Rust + LrcCore) & Build Unsigned iOS IPA
     runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Swift version
-        run: swift --version
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          rustc --version
+          cargo --version
 
-      - name: Run LrcCore SwiftPM tests
+      - name: Install Rust iOS targets
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Native/TagEngineRust
+
+      - name: Run Rust TagEngine unit tests
+        working-directory: Native/TagEngineRust
+        run: cargo test -- --nocapture
+
+      - name: Build TagEngine.xcframework (iOS Device + Universal Simulator)
+        working-directory: Native/TagEngineRust
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios-sim
+          cargo build --release --target x86_64-apple-ios
+
+          mkdir -p target/universal-ios-sim
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libtag_engine.a \
+            target/x86_64-apple-ios/release/libtag_engine.a \
+            -output target/universal-ios-sim/libtag_engine.a
+
+          rm -rf ../../Frameworks/TagEngine.xcframework
+          mkdir -p ../../Frameworks
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libtag_engine.a \
+            -headers include \
+            -library target/universal-ios-sim/libtag_engine.a \
+            -headers include \
+            -output ../../Frameworks/TagEngine.xcframework
+
+          ls -la ../../Frameworks/TagEngine.xcframework
+
+      - name: Run LrcCore SwiftPM unit tests
         working-directory: Packages/LrcCore
         run: swift test --parallel
-
-  build-ios:
-    name: Build iOS App & Unsigned IPA
-    needs: test-core
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Show Xcode version
-        run: xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -41,7 +73,7 @@ jobs:
       - name: Resolve Swift Package dependencies
         run: xcodebuild -resolvePackageDependencies -project LRCEditor.xcodeproj -scheme LRCEditor
 
-      - name: Build for iOS Simulator (Compile Verification)
+      - name: Build for iOS Simulator (Compile & Link Verification)
         run: |
           xcodebuild \
             -project LRCEditor.xcodeproj \

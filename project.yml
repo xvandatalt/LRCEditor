@@ -20,6 +20,8 @@ targets:
           - Info.plist
     dependencies:
       - package: LrcCore
+      - framework: Frameworks/TagEngine.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_NAME: LRCEditor

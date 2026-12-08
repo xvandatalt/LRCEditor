@@ -5,6 +5,13 @@ import UniformTypeIdentifiers
 struct EditorRootView: View {
     @ObservedObject var viewModel: LrcEditorViewModel
     @ObservedObject var audioPlayer: AudioPlayerController
+    var embeddedTrackName: String? = nil
+    var onApplyEmbeddedLyrics: ((String) -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+
+    private var isEmbeddedMode: Bool {
+        onApplyEmbeddedLyrics != nil
+    }
 
     private enum ImportTarget {
         case audio
@@ -21,7 +28,7 @@ struct EditorRootView: View {
     private var allowedImportTypes: [UTType] {
         switch importTarget {
         case .audio:
-            return [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+            return UTType.supportedAudioTypes
         case .lyrics:
             return [.lrcLyrics, .plainText]
         }
@@ -109,23 +116,41 @@ struct EditorRootView: View {
                     )
                 }
             }
-            .navigationTitle("LRC Editor")
+            .navigationTitle(isEmbeddedMode ? "Sửa lời nhúng (LRC)" : "Trình sửa .LRC")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
+                    if let onDismiss {
+                        Button(isEmbeddedMode ? "Hủy" : "Đóng") {
+                            audioPlayer.pause()
+                            onDismiss()
+                        }
+                    }
+
                     Menu {
-                        Button {
-                            importTarget = .audio
-                            isShowingImporter = true
-                        } label: {
-                            Label("Mở tệp nhạc (MP3/M4A/FLAC/WAV)", systemImage: "music.note")
+                        if !isEmbeddedMode {
+                            Button {
+                                importTarget = .audio
+                                isShowingImporter = true
+                            } label: {
+                                Label("Mở tệp nhạc (MP3/M4A/FLAC/WAV)", systemImage: "music.note")
+                            }
                         }
 
                         Button {
                             importTarget = .lyrics
                             isShowingImporter = true
                         } label: {
-                            Label("Mở tệp .LRC / .TXT", systemImage: "doc.text")
+                            Label("Nhập từ tệp .LRC / .TXT", systemImage: "doc.text")
+                        }
+
+                        if isEmbeddedMode {
+                            Button {
+                                exportDocument = LrcTextDocument(text: viewModel.exportString())
+                                isShowingExporter = true
+                            } label: {
+                                Label("Xuất thêm tệp .LRC rời", systemImage: "square.and.arrow.up")
+                            }
                         }
 
                         Divider()
@@ -177,13 +202,23 @@ struct EditorRootView: View {
                         Image(systemName: "gearshape")
                     }
 
-                    Button {
-                        exportDocument = LrcTextDocument(text: viewModel.exportString())
-                        isShowingExporter = true
-                    } label: {
-                        Label("Lưu", systemImage: "square.and.arrow.down")
+                    if let onApplyEmbeddedLyrics {
+                        Button {
+                            audioPlayer.pause()
+                            onApplyEmbeddedLyrics(viewModel.exportString())
+                        } label: {
+                            Text("Áp dụng")
+                                .font(.body.weight(.semibold))
+                        }
+                    } else {
+                        Button {
+                            exportDocument = LrcTextDocument(text: viewModel.exportString())
+                            isShowingExporter = true
+                        } label: {
+                            Label("Lưu", systemImage: "square.and.arrow.down")
+                        }
+                        .font(.body.weight(.semibold))
                     }
-                    .font(.body.weight(.semibold))
                 }
             }
             .fileImporter(
@@ -258,13 +293,11 @@ struct EditorRootView: View {
 
     private var fileStatusBar: some View {
         HStack(spacing: 10) {
-            Button {
-                importTarget = .audio
-                isShowingImporter = true
-            } label: {
+            if isEmbeddedMode {
                 HStack(spacing: 5) {
-                    Image(systemName: audioPlayer.isLoaded ? "music.note" : "plus.circle")
-                    Text(audioPlayer.trackInfo?.fileName ?? "Chọn tệp nhạc")
+                    Image(systemName: "music.note")
+                        .foregroundColor(.accentColor)
+                    Text(embeddedTrackName ?? audioPlayer.trackInfo?.fileName ?? "Bài hát đang sửa")
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -273,11 +306,32 @@ struct EditorRootView: View {
                 .padding(.vertical, 5)
                 .background(Color(.secondarySystemBackground))
                 .clipShape(Capsule())
+            } else {
+                Button {
+                    importTarget = .audio
+                    isShowingImporter = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: audioPlayer.isLoaded ? "music.note" : "plus.circle")
+                        Text(audioPlayer.trackInfo?.fileName ?? "Chọn tệp nhạc")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(Capsule())
+                }
             }
 
             Spacer()
 
-            if let lrcName = viewModel.currentFileName {
+            if isEmbeddedMode {
+                Text("\(viewModel.lines.count) dòng")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else if let lrcName = viewModel.currentFileName {
                 Label(lrcName, systemImage: "doc.text")
                     .font(.caption)
                     .foregroundColor(.secondary)

@@ -1,0 +1,4 @@
+module TagEngine {
+    header "tag_engine.h"
+    export *
+}

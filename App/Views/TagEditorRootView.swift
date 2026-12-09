@@ -3,18 +3,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-extension UTType {
-    static var supportedAudioTypes: [UTType] {
-        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
-        for ext in ["flac", "ogg", "opus", "m4a", "mp4", "aac", "aif"] {
-            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
-                types.append(ut)
-            }
-        }
-        return types
-    }
-}
-
 /// Main screen of the app: full-featured Tag Editor (porting Musicolet `Tag2Activity`),
 /// launching `EditorRootView` on demand when the user chooses to edit embedded LRC lyrics
 /// or open a standalone `.lrc` file.
@@ -26,18 +14,52 @@ struct TagEditorRootView: View {
 
     @StateObject private var embeddedLrcVM = LrcEditorViewModel(persistDraftToDefaults: false)
 
+    /// Persisted user preference: open files in-place (`false`, overwrites directly on Save)
+    /// vs open as sandbox copy (`true`, works everywhere including Recents / iCloud / Drive & exports on Save).
+    @AppStorage("tag_editor_open_as_copy") private var openAsCopyMode: Bool = false
+
     private enum PendingDiscardAction {
-        case openAudioPicker
+        case openSingleAudio(asCopy: Bool)
+        case openBatchAudio(asCopy: Bool)
         case closeTracks
     }
 
-    @State private var isShowingAudioImporter = false
-    @State private var isShowingImageFileImporter = false
-    @State private var isShowingPhotoLibrary = false
-    @State private var isShowingEmbeddedLrcEditor = false
+    private enum ActiveSheet: Identifiable {
+        case pickSingleAudio(asCopy: Bool)
+        case pickBatchAudio(asCopy: Bool)
+        case pickArtworkFromFiles
+        case pickArtworkFromPhotos
+        case batchTrackList
+        case exportUpdatedAudio
+
+        var id: String {
+            switch self {
+            case .pickSingleAudio(let copy): return "pickSingle_\(copy)"
+            case .pickBatchAudio(let copy): return "pickBatch_\(copy)"
+            case .pickArtworkFromFiles: return "pickArtFiles"
+            case .pickArtworkFromPhotos: return "pickArtPhotos"
+            case .batchTrackList: return "batchList"
+            case .exportUpdatedAudio: return "exportAudio"
+            }
+        }
+    }
+
+    private enum ActiveCover: Identifiable {
+        case embeddedLrc
+        case standaloneLrc
+
+        var id: String {
+            switch self {
+            case .embeddedLrc: return "embeddedLrc"
+            case .standaloneLrc: return "standaloneLrc"
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet? = nil
+    @State private var activeCover: ActiveCover? = nil
     @State private var pendingDiscardAction: PendingDiscardAction? = nil
     @State private var isShowingDiscardConfirm = false
-    @State private var isShowingTrackListSheet = false
 
     private var navigationTitleText: String {
         if tagVM.isEmpty {
@@ -59,10 +81,12 @@ struct TagEditorRootView: View {
                         trailingToolbarItems
                     }
                 }
-                .background(fileImporterHostViews)
-                .background(modalSheetHostViews)
-                .background(modalCoverHostViews)
-                .background(readOnlyExporterHostView)
+                .sheet(item: $activeSheet) { sheet in
+                    sheetContent(for: sheet)
+                }
+                .fullScreenCover(item: $activeCover) { cover in
+                    coverContent(for: cover)
+                }
                 .confirmationDialog(
                     "Bạn có thay đổi chưa lưu",
                     isPresented: $isShowingDiscardConfirm,
@@ -71,6 +95,18 @@ struct TagEditorRootView: View {
                     discardConfirmButtons
                 } message: {
                     Text("Nếu rời khỏi bây giờ, các chỉnh sửa tag và lời nhúng chưa lưu sẽ bị mất.")
+                }
+                .onChange(of: isShowingStandaloneLrc) { shouldShow in
+                    if shouldShow {
+                        activeCover = .standaloneLrc
+                    } else if activeCover == .standaloneLrc {
+                        activeCover = nil
+                    }
+                }
+                .onChange(of: tagVM.pendingExportURLs) { urls in
+                    if !urls.isEmpty {
+                        activeSheet = .exportUpdatedAudio
+                    }
                 }
         }
         .navigationViewStyle(.stack)
@@ -91,18 +127,161 @@ struct TagEditorRootView: View {
     }
 
     @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .pickSingleAudio(let asCopy):
+            DocumentOpenPicker(
+                contentTypes: UTType.supportedAudioPickerTypes,
+                allowsMultipleSelection: false,
+                asCopy: asCopy,
+                onPicked: { urls in
+                    activeSheet = nil
+                    guard !urls.isEmpty else { return }
+                    Task {
+                        await tagVM.loadTracks(urls: urls, isCopiedImport: asCopy)
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .pickBatchAudio(let asCopy):
+            DocumentOpenPicker(
+                contentTypes: UTType.supportedAudioPickerTypes,
+                allowsMultipleSelection: true,
+                asCopy: asCopy,
+                onPicked: { urls in
+                    activeSheet = nil
+                    guard !urls.isEmpty else { return }
+                    Task {
+                        await tagVM.loadTracks(urls: urls, isCopiedImport: asCopy)
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .pickArtworkFromFiles:
+            DocumentOpenPicker(
+                contentTypes: [.image],
+                allowsMultipleSelection: false,
+                asCopy: true,
+                onPicked: { urls in
+                    activeSheet = nil
+                    guard let url = urls.first else { return }
+                    if let data = try? Data(contentsOf: url) {
+                        tagVM.setPickedArtwork(imageData: data)
+                    } else {
+                        tagVM.errorBanner = "Không thể đọc tệp ảnh đã chọn."
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .pickArtworkFromPhotos:
+            PhotoLibraryPicker(
+                onPickedData: { data in
+                    activeSheet = nil
+                    tagVM.setPickedArtwork(imageData: data)
+                },
+                onPickedImage: { image in
+                    activeSheet = nil
+                    tagVM.setPickedArtwork(image: image)
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+
+        case .batchTrackList:
+            batchTrackListSheet
+
+        case .exportUpdatedAudio:
+            DocumentExportPicker(
+                urls: tagVM.pendingExportURLs,
+                onCompleted: { exportedURLs in
+                    activeSheet = nil
+                    tagVM.cleanupPendingExport()
+                    if exportedURLs.count == 1, let first = exportedURLs.first {
+                        tagVM.showBanner("Đã lưu tệp tại \(first.lastPathComponent)")
+                    } else if exportedURLs.count > 1 {
+                        tagVM.showBanner("Đã lưu \(exportedURLs.count) tệp nhạc đã cập nhật")
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                    tagVM.cleanupPendingExport()
+                }
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private func coverContent(for cover: ActiveCover) -> some View {
+        switch cover {
+        case .embeddedLrc:
+            EditorRootView(
+                viewModel: embeddedLrcVM,
+                audioPlayer: audioPlayer,
+                embeddedTrackName: tagVM.isBatchMode
+                    ? "\(tagVM.tracks.count) bài hát (mẫu: \(tagVM.primaryTrack?.fileName ?? ""))"
+                    : tagVM.primaryTrack?.fileName,
+                onApplyEmbeddedLyrics: { updatedLyrics in
+                    tagVM.applyLyricsFromEditor(updatedLyrics)
+                    activeCover = nil
+                },
+                onDismiss: {
+                    activeCover = nil
+                }
+            )
+
+        case .standaloneLrc:
+            EditorRootView(
+                viewModel: standaloneLrcVM,
+                audioPlayer: audioPlayer,
+                embeddedTrackName: nil,
+                onApplyEmbeddedLyrics: nil,
+                onDismiss: {
+                    activeCover = nil
+                    isShowingStandaloneLrc = false
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
     private var leadingToolbarItems: some View {
         if !tagVM.isEmpty {
             Menu {
                 Button {
-                    requestOrPerform(.openAudioPicker)
+                    requestOrPerform(.openSingleAudio(asCopy: openAsCopyMode))
                 } label: {
-                    Label("Mở tệp nhạc khác...", systemImage: "folder")
+                    Label("Mở 1 bài hát khác...", systemImage: "music.note")
+                }
+
+                Button {
+                    requestOrPerform(.openBatchAudio(asCopy: openAsCopyMode))
+                } label: {
+                    Label("Mở nhiều bài (Hàng loạt)...", systemImage: "square.stack.3d.up")
+                }
+
+                Button {
+                    requestOrPerform(.openSingleAudio(asCopy: true))
+                } label: {
+                    Label("Mở bản sao (iCloud / Drive / Gần đây)...", systemImage: "doc.on.doc")
                 }
 
                 if tagVM.isBatchMode {
                     Button {
-                        isShowingTrackListSheet = true
+                        activeSheet = .batchTrackList
                     } label: {
                         Label("Xem danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
                     }
@@ -155,106 +334,6 @@ struct TagEditorRootView: View {
         }
     }
 
-    private var fileImporterHostViews: some View {
-        ZStack {
-            Color.clear
-                .fileImporter(
-                    isPresented: $isShowingAudioImporter,
-                    allowedContentTypes: UTType.supportedAudioTypes,
-                    allowsMultipleSelection: true
-                ) { result in
-                    handleAudioImportResult(result)
-                }
-
-            Color.clear
-                .fileImporter(
-                    isPresented: $isShowingImageFileImporter,
-                    allowedContentTypes: [.image],
-                    allowsMultipleSelection: false
-                ) { result in
-                    handleImageImportResult(result)
-                }
-        }
-    }
-
-    private var modalSheetHostViews: some View {
-        ZStack {
-            Color.clear
-                .sheet(isPresented: $isShowingPhotoLibrary) {
-                    PhotoLibraryPicker(
-                        onPickedData: { data in
-                            tagVM.setPickedArtwork(imageData: data)
-                        },
-                        onPickedImage: { image in
-                            tagVM.setPickedArtwork(image: image)
-                        },
-                        onCancel: {}
-                    )
-                }
-
-            Color.clear
-                .sheet(isPresented: $isShowingTrackListSheet) {
-                    batchTrackListSheet
-                }
-        }
-    }
-
-    private var modalCoverHostViews: some View {
-        ZStack {
-            Color.clear
-                .fullScreenCover(isPresented: $isShowingEmbeddedLrcEditor) {
-                    EditorRootView(
-                        viewModel: embeddedLrcVM,
-                        audioPlayer: audioPlayer,
-                        embeddedTrackName: tagVM.isBatchMode
-                            ? "\(tagVM.tracks.count) bài hát (mẫu: \(tagVM.primaryTrack?.fileName ?? ""))"
-                            : tagVM.primaryTrack?.fileName,
-                        onApplyEmbeddedLyrics: { updatedLyrics in
-                            tagVM.applyLyricsFromEditor(updatedLyrics)
-                            isShowingEmbeddedLrcEditor = false
-                        },
-                        onDismiss: {
-                            isShowingEmbeddedLrcEditor = false
-                        }
-                    )
-                }
-
-            Color.clear
-                .fullScreenCover(isPresented: $isShowingStandaloneLrc) {
-                    EditorRootView(
-                        viewModel: standaloneLrcVM,
-                        audioPlayer: audioPlayer,
-                        embeddedTrackName: nil,
-                        onApplyEmbeddedLyrics: nil,
-                        onDismiss: {
-                            isShowingStandaloneLrc = false
-                        }
-                    )
-                }
-        }
-    }
-
-    private var readOnlyExporterHostView: some View {
-        Color.clear
-            .fileExporter(
-                isPresented: Binding(
-                    get: { tagVM.pendingReadOnlyExport != nil },
-                    set: { if !$0 { tagVM.cleanupPendingExport() } }
-                ),
-                document: tagVM.pendingReadOnlyExport?.document ?? ExportedAudioDocument(),
-                contentType: .audio,
-                defaultFilename: tagVM.pendingReadOnlyExport?.suggestedFileName ?? "updated_audio"
-            ) { result in
-                tagVM.cleanupPendingExport()
-                switch result {
-                case .success(let exportedURL):
-                    tagVM.showBanner("Đã lưu bản sao tại \(exportedURL.lastPathComponent)")
-                case .failure(let error):
-                    tagVM.errorBanner = "Lỗi lưu bản sao: \(error.localizedDescription)"
-                }
-            }
-    }
-
     private var batchTrackListSheet: some View {
         NavigationView {
             List(tagVM.tracks) { track in
@@ -282,7 +361,7 @@ struct TagEditorRootView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
-                        isShowingTrackListSheet = false
+                        activeSheet = nil
                     }
                 }
             }
@@ -313,49 +392,19 @@ struct TagEditorRootView: View {
         }
     }
 
-    private func handleAudioImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            Task {
-                await tagVM.loadTracks(urls: urls)
-            }
-        case .failure(let error):
-            tagVM.errorBanner = "Không thể chọn tệp nhạc: \(error.localizedDescription)"
-        }
-    }
-
-    private func handleImageImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            if let data = try? Data(contentsOf: url) {
-                tagVM.setPickedArtwork(imageData: data)
-            } else {
-                tagVM.errorBanner = "Không thể đọc tệp ảnh đã chọn."
-            }
-        case .failure(let error):
-            tagVM.errorBanner = "Không thể chọn tệp ảnh: \(error.localizedDescription)"
-        }
-    }
-
     // MARK: - Welcome / Empty Screen
 
     private var welcomeView: some View {
         ScrollView {
-            VStack(spacing: 24) {
-                Spacer(minLength: 28)
+            VStack(spacing: 20) {
+                Spacer(minLength: 20)
 
                 ZStack {
                     Circle()
                         .fill(Color.accentColor.opacity(0.14))
-                        .frame(width: 96, height: 96)
+                        .frame(width: 92, height: 92)
                     Image(systemName: "tag.fill")
-                        .font(.system(size: 40, weight: .semibold))
+                        .font(.system(size: 38, weight: .semibold))
                         .foregroundColor(.accentColor)
                 }
 
@@ -366,21 +415,40 @@ struct TagEditorRootView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                 }
 
                 if let err = tagVM.errorBanner {
                     bannerView(text: err, isError: true)
                 }
 
-                VStack(spacing: 12) {
+                // File open mode selector (In-place vs Copy for iCloud / Drive / Recents)
+                VStack(spacing: 6) {
+                    Picker("Chế độ mở tệp", selection: $openAsCopyMode) {
+                        Text("Sửa trực tiếp (Trên iPhone)").tag(false)
+                        Text("Mở bản sao (iCloud / Drive)").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(
+                        openAsCopyMode
+                            ? "Mở bản sao: luôn chọn được ở mọi thư mục (Gần đây, iCloud, Drive); khi bấm Lưu sẽ chọn nơi xuất tệp."
+                            : "Sửa trực tiếp: ghi đè thẳng lên tệp gốc trong mục Trên iPhone (nếu thư mục bị chặn hãy chuyển sang Mở bản sao)."
+                    )
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 4)
+
+                VStack(spacing: 10) {
                     Button {
-                        isShowingAudioImporter = true
+                        activeSheet = .pickSingleAudio(asCopy: openAsCopyMode)
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: "music.note.list")
+                            Image(systemName: "music.note")
                                 .font(.headline)
-                            Text("Chọn tệp nhạc (1 hoặc nhiều bài)")
+                            Text("Chọn 1 bài hát (1 chạm mở ngay)")
                                 .font(.headline)
                         }
                         .frame(maxWidth: .infinity)
@@ -388,6 +456,20 @@ struct TagEditorRootView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+
+                    Button {
+                        activeSheet = .pickBatchAudio(asCopy: openAsCopyMode)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Chọn nhiều bài (Sửa hàng loạt)")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
 
                     Button {
                         isShowingStandaloneLrc = true
@@ -399,11 +481,11 @@ struct TagEditorRootView: View {
                                 .font(.subheadline.weight(.semibold))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 11)
                     }
                     .buttonStyle(.bordered)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 4)
 
                 VStack(alignment: .leading, spacing: 10) {
                     featureRow(
@@ -425,7 +507,7 @@ struct TagEditorRootView: View {
                 .padding(16)
                 .background(Color(.secondarySystemGroupedBackground))
                 .cornerRadius(14)
-                .padding(.top, 8)
+                .padding(.top, 4)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 32)
@@ -489,7 +571,7 @@ struct TagEditorRootView: View {
                             .foregroundColor(.orange)
                         Spacer()
                         Button("Danh sách") {
-                            isShowingTrackListSheet = true
+                            activeSheet = .batchTrackList
                         }
                         .font(.caption.weight(.semibold))
                     }
@@ -522,6 +604,15 @@ struct TagEditorRootView: View {
                                 .background(Color.accentColor.opacity(0.14))
                                 .foregroundColor(.accentColor)
                                 .cornerRadius(4)
+                            if track.isCopiedImport {
+                                Text("Bản sao")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14))
+                                    .foregroundColor(.purple)
+                                    .cornerRadius(4)
+                            }
                             if track.durationMs > 0 {
                                 Text(LrcTimeCodec.formatTime(ms: track.durationMs, isHourLong: track.durationMs >= LrcTimeCodec.hourThresholdMs, twoDigitMinutes: true))
                                     .font(.caption.monospacedDigit())
@@ -574,12 +665,12 @@ struct TagEditorRootView: View {
             HStack(spacing: 10) {
                 Menu {
                     Button {
-                        isShowingPhotoLibrary = true
+                        activeSheet = .pickArtworkFromPhotos
                     } label: {
                         Label("Chọn từ Thư viện Ảnh", systemImage: "photo.on.rectangle")
                     }
                     Button {
-                        isShowingImageFileImporter = true
+                        activeSheet = .pickArtworkFromFiles
                     } label: {
                         Label("Chọn tệp ảnh từ Files", systemImage: "folder")
                     }
@@ -805,20 +896,37 @@ struct TagEditorRootView: View {
     }
 
     private func bannerView(text: String, isError: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-            Text(text)
-                .font(.caption.weight(.medium))
-            Spacer()
-            Button {
-                if isError {
-                    tagVM.errorBanner = nil
-                } else {
-                    tagVM.statusBanner = nil
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                Text(text)
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button {
+                    if isError {
+                        tagVM.errorBanner = nil
+                    } else {
+                        tagVM.statusBanner = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
                 }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
+            }
+
+            if isError && !openAsCopyMode && tagVM.isEmpty {
+                Button {
+                    openAsCopyMode = true
+                    tagVM.errorBanner = nil
+                    activeSheet = .pickSingleAudio(asCopy: true)
+                } label: {
+                    Text("Thử mở bằng chế độ Bản sao (iCloud / Drive)")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.22))
+                        .cornerRadius(7)
+                }
             }
         }
         .foregroundColor(.white)
@@ -870,7 +978,7 @@ struct TagEditorRootView: View {
             }
         }
 
-        isShowingEmbeddedLrcEditor = true
+        activeCover = .embeddedLrc
     }
 
     private func requestOrPerform(_ action: PendingDiscardAction) {
@@ -884,8 +992,10 @@ struct TagEditorRootView: View {
 
     private func performDiscardAction(_ action: PendingDiscardAction) {
         switch action {
-        case .openAudioPicker:
-            isShowingAudioImporter = true
+        case .openSingleAudio(let asCopy):
+            activeSheet = .pickSingleAudio(asCopy: asCopy)
+        case .openBatchAudio(let asCopy):
+            activeSheet = .pickBatchAudio(asCopy: asCopy)
         case .closeTracks:
             audioPlayer.stopAndRelease()
             tagVM.clearAllTracks()

@@ -35,7 +35,11 @@ enum TagEngineBridge {
     }
 
     /// Reads tags, audio format, duration, and primary embedded artwork from `url`.
-    static func readTrack(url: URL) throws -> LoadedAudioTrack {
+    static func readTrack(url: URL, isCopiedImport: Bool = false) throws -> LoadedAudioTrack {
+        if isCopiedImport {
+            return try readTrackDirect(at: url, originalURL: url, isCopiedImport: true)
+        }
+
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
@@ -47,8 +51,18 @@ enum TagEngineBridge {
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { readableURL in
             innerResult = Result {
-                try readTrackDirect(at: readableURL, originalURL: url)
+                try readTrackDirect(at: readableURL, originalURL: url, isCopiedImport: false)
             }
+        }
+
+        if let innerResult, case .success(let track) = innerResult {
+            return track
+        }
+
+        // Fallback: some iOS File Providers & sideloaded sandboxes block NSFileCoordinator
+        // even when direct POSIX read works on the security-scoped URL.
+        if let directTrack = try? readTrackDirect(at: url, originalURL: url, isCopiedImport: false) {
+            return directTrack
         }
 
         if let coordinatorError {
@@ -62,7 +76,11 @@ enum TagEngineBridge {
         return try innerResult.get()
     }
 
-    private static func readTrackDirect(at fileURL: URL, originalURL: URL) throws -> LoadedAudioTrack {
+    private static func readTrackDirect(
+        at fileURL: URL,
+        originalURL: URL,
+        isCopiedImport: Bool
+    ) throws -> LoadedAudioTrack {
         let path = fileURL.path
         let jsonStr: String = try path.withCString { cPath in
             guard let ptr = tag_engine_read_json(cPath) else {
@@ -115,7 +133,8 @@ enum TagEngineBridge {
             durationMs: raw.durationMs,
             originalTags: fields,
             hasArtwork: raw.hasArtwork && artworkData != nil,
-            artworkData: artworkData
+            artworkData: artworkData,
+            isCopiedImport: isCopiedImport
         )
     }
 
@@ -123,13 +142,14 @@ enum TagEngineBridge {
     static func writeTrack(
         url: URL,
         patch: TagPatchPayload,
-        artworkState: ArtworkEditState
+        artworkState: ArtworkEditState,
+        isCopiedImport: Bool = false
     ) throws {
         guard patch.hasAnyFieldChange || artworkState != .unchanged else {
             return
         }
 
-        let accessed = url.startAccessingSecurityScopedResource()
+        let accessed = !isCopiedImport && url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
@@ -162,12 +182,20 @@ enum TagEngineBridge {
             }
         }
 
-        try copySourceToTemp(sourceURL: url, tempURL: tempURL)
+        if isCopiedImport {
+            try fm.copyItem(at: url, to: tempURL)
+        } else {
+            try copySourceToTemp(sourceURL: url, tempURL: tempURL)
+        }
 
         // 3. Invoke Rust lofty TagEngine on the temporary copy
         try writeTagsDirect(at: tempURL, patch: patch, artworkState: artworkState)
 
-        // 4. Atomically replace original via NSFileCoordinator
+        // 4. Atomically replace local copy or original via NSFileCoordinator
+        if isCopiedImport {
+            _ = try fm.replaceItemAt(url, withItemAt: tempURL, backupItemName: nil, options: [])
+            return
+        }
         var coordinatorError: NSError?
         var replaceError: Error?
         let coordinator = NSFileCoordinator()
@@ -266,8 +294,16 @@ enum TagEngineBridge {
                 copyError = error
             }
         }
-        if let err = coordinatorError ?? copyError {
-            throw TagWriteError.ioFailure("Không thể tạo bản sao tạm để chỉnh sửa: \(err.localizedDescription)")
+        if coordinatorError != nil || copyError != nil {
+            // Direct copy fallback if FileCoordinator fails on security-scoped URL
+            try? FileManager.default.removeItem(at: tempURL)
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: tempURL)
+                return
+            } catch {
+                let err = coordinatorError ?? copyError ?? error
+                throw TagWriteError.ioFailure("Không thể tạo bản sao tạm để chỉnh sửa: \(err.localizedDescription)")
+            }
         }
     }
 

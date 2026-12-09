@@ -3,14 +3,6 @@ import LrcCore
 import SwiftUI
 import UIKit
 
-/// Pending read-only fallback export when an iOS File Provider blocks in-place replacement.
-struct PendingAudioExport: Identifiable {
-    let id = UUID()
-    let tempFileURL: URL
-    let suggestedFileName: String
-    let document: ExportedAudioDocument
-}
-
 /// Central state machine for the main Tag Editor screen, faithfully porting
 /// Musicolet's `Tag2Activity` (single + batch editing, common-field intersection,
 /// artwork replace/remove/revert, embedded LRC round-trip, dirty-check, safe write-back).
@@ -30,9 +22,10 @@ final class TagEditorViewModel: ObservableObject {
 
     @Published var statusBanner: String? = nil
     @Published var errorBanner: String? = nil
-    @Published var pendingReadOnlyExport: PendingAudioExport? = nil
+    @Published var pendingExportURLs: [URL] = []
 
     private var activeSecurityScopedURLs: [URL] = []
+    private var temporaryExportCleanupURLs: [URL] = []
 
     var isEmpty: Bool { tracks.isEmpty }
     var isBatchMode: Bool { tracks.count > 1 }
@@ -130,7 +123,7 @@ final class TagEditorViewModel: ObservableObject {
     }
 
     /// Loads one or more selected audio files and computes common baseline tags.
-    func loadTracks(urls: [URL]) async {
+    func loadTracks(urls: [URL], isCopiedImport: Bool = false) async {
         guard !urls.isEmpty else { return }
 
         isBusy = true
@@ -140,13 +133,15 @@ final class TagEditorViewModel: ObservableObject {
 
         releaseSecurityScopes()
 
-        var acquiredURLs: [URL] = []
-        for url in urls {
-            if url.startAccessingSecurityScopedResource() {
-                acquiredURLs.append(url)
+        if !isCopiedImport {
+            var acquiredURLs: [URL] = []
+            for url in urls {
+                if url.startAccessingSecurityScopedResource() {
+                    acquiredURLs.append(url)
+                }
             }
+            activeSecurityScopedURLs = acquiredURLs
         }
-        activeSecurityScopedURLs = acquiredURLs
 
         var loaded: [LoadedAudioTrack] = []
         var failedCount = 0
@@ -157,7 +152,7 @@ final class TagEditorViewModel: ObservableObject {
             progressFraction = Double(index + 1) / Double(urls.count)
 
             let result: Result<LoadedAudioTrack, Error> = await Task.detached(priority: .userInitiated) {
-                Result { try TagEngineBridge.readTrack(url: url) }
+                Result { try TagEngineBridge.readTrack(url: url, isCopiedImport: isCopiedImport) }
             }.value
 
             switch result {
@@ -185,7 +180,8 @@ final class TagEditorViewModel: ObservableObject {
         if failedCount > 0 {
             showBanner("Đã nạp \(loaded.count) bài (\(failedCount) tệp không đọc được)")
         } else if loaded.count == 1 {
-            showBanner("Đã mở \(loaded[0].fileName) (\(loaded[0].formatName))")
+            let suffix = isCopiedImport ? " • Chế độ bản sao" : ""
+            showBanner("Đã mở \(loaded[0].fileName) (\(loaded[0].formatName))\(suffix)")
         } else {
             showBanner("Đã nạp \(loaded.count) bài hát (Chế độ chỉnh sửa hàng loạt)")
         }
@@ -271,7 +267,8 @@ final class TagEditorViewModel: ObservableObject {
 
         var successCount = 0
         var lastErrorMsg: String?
-        var firstReadOnlyExport: PendingAudioExport?
+        var urlsToExport: [URL] = []
+        var tempCleanupURLs: [URL] = []
 
         for (index, track) in currentTracks.enumerated() {
             progressMessage = "Đang áp dụng thay đổi (\(index + 1)/\(currentTracks.count))..."
@@ -295,7 +292,8 @@ final class TagEditorViewModel: ObservableObject {
                     try TagEngineBridge.writeTrack(
                         url: track.url,
                         patch: patch,
-                        artworkState: artState
+                        artworkState: artState,
+                        isCopiedImport: track.isCopiedImport
                     )
                 }
             }.value
@@ -303,15 +301,13 @@ final class TagEditorViewModel: ObservableObject {
             switch writeResult {
             case .success:
                 successCount += 1
+                if track.isCopiedImport {
+                    urlsToExport.append(track.url)
+                }
             case .failure(let error):
-                if case TagWriteError.readOnlyDestination(let tempURL, let name) = error,
-                   firstReadOnlyExport == nil,
-                   let data = try? Data(contentsOf: tempURL) {
-                    firstReadOnlyExport = PendingAudioExport(
-                        tempFileURL: tempURL,
-                        suggestedFileName: name,
-                        document: ExportedAudioDocument(data: data)
-                    )
+                if case TagWriteError.readOnlyDestination(let tempURL, _) = error {
+                    urlsToExport.append(tempURL)
+                    tempCleanupURLs.append(tempURL)
                 }
                 lastErrorMsg = error.localizedDescription
             }
@@ -321,7 +317,7 @@ final class TagEditorViewModel: ObservableObject {
         var refreshed: [LoadedAudioTrack] = []
         for track in currentTracks {
             let reread: Result<LoadedAudioTrack, Error> = await Task.detached(priority: .userInitiated) {
-                Result { try TagEngineBridge.readTrack(url: track.url) }
+                Result { try TagEngineBridge.readTrack(url: track.url, isCopiedImport: track.isCopiedImport) }
             }.value
             switch reread {
             case .success(let updated):
@@ -340,9 +336,14 @@ final class TagEditorViewModel: ObservableObject {
         progressMessage = nil
         progressFraction = nil
 
-        if let readOnly = firstReadOnlyExport {
-            pendingReadOnlyExport = readOnly
-            errorBanner = lastErrorMsg
+        if !urlsToExport.isEmpty {
+            temporaryExportCleanupURLs = tempCleanupURLs
+            pendingExportURLs = urlsToExport
+            if let lastErrorMsg {
+                errorBanner = lastErrorMsg
+            } else {
+                showBanner("Đã cập nhật tag — hãy chọn thư mục để lưu tệp nhạc đã sửa")
+            }
         } else if successCount == currentTracks.count {
             showBanner(
                 currentTracks.count == 1
@@ -355,10 +356,11 @@ final class TagEditorViewModel: ObservableObject {
     }
 
     func cleanupPendingExport() {
-        if let pending = pendingReadOnlyExport {
-            try? FileManager.default.removeItem(at: pending.tempFileURL)
-            pendingReadOnlyExport = nil
+        for tempURL in temporaryExportCleanupURLs {
+            try? FileManager.default.removeItem(at: tempURL)
         }
+        temporaryExportCleanupURLs.removeAll()
+        pendingExportURLs.removeAll()
     }
 
     // MARK: - Helpers

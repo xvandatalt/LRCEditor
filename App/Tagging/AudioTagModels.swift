@@ -119,6 +119,7 @@ struct LoadedAudioTrack: Identifiable, Equatable {
     var originalTags: AudioTagFields
     var hasArtwork: Bool
     var artworkData: Data?
+    var isCopiedImport: Bool
 
     init(
         id: UUID = UUID(),
@@ -128,7 +129,8 @@ struct LoadedAudioTrack: Identifiable, Equatable {
         durationMs: Int64,
         originalTags: AudioTagFields,
         hasArtwork: Bool,
-        artworkData: Data?
+        artworkData: Data?,
+        isCopiedImport: Bool = false
     ) {
         self.id = id
         self.url = url
@@ -138,6 +140,7 @@ struct LoadedAudioTrack: Identifiable, Equatable {
         self.originalTags = originalTags
         self.hasArtwork = hasArtwork
         self.artworkData = artworkData
+        self.isCopiedImport = isCopiedImport
     }
 }
 

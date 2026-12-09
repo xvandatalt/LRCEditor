@@ -13,26 +13,25 @@ struct EditorRootView: View {
         onApplyEmbeddedLyrics != nil
     }
 
-    private enum ImportTarget {
-        case audio
-        case lyrics
-    }
+    private enum ActiveEditorSheet: Identifiable {
+        case pickAudio
+        case pickLyrics
+        case settings
+        case editLine(Int)
 
-    @State private var importTarget: ImportTarget = .audio
-    @State private var isShowingImporter = false
-    @State private var isShowingExporter = false
-    @State private var exportDocument = LrcTextDocument()
-    @State private var isShowingSettings = false
-    @State private var editingLineIndex: Int? = nil
-
-    private var allowedImportTypes: [UTType] {
-        switch importTarget {
-        case .audio:
-            return UTType.supportedAudioTypes
-        case .lyrics:
-            return [.lrcLyrics, .plainText]
+        var id: String {
+            switch self {
+            case .pickAudio: return "pickAudio"
+            case .pickLyrics: return "pickLyrics"
+            case .settings: return "settings"
+            case .editLine(let idx): return "editLine_\(idx)"
+            }
         }
     }
+
+    @State private var activeSheet: ActiveEditorSheet? = nil
+    @State private var isShowingExporter = false
+    @State private var exportDocument = LrcTextDocument()
 
     var body: some View {
         NavigationView {
@@ -82,8 +81,7 @@ struct EditorRootView: View {
                         SimpleLyricsView(
                             viewModel: viewModel,
                             onImportLyrics: {
-                                importTarget = .lyrics
-                                isShowingImporter = true
+                                activeSheet = .pickLyrics
                             }
                         )
                     case .synced:
@@ -91,7 +89,7 @@ struct EditorRootView: View {
                             viewModel: viewModel,
                             audioPlayer: audioPlayer,
                             onEditLine: { idx in
-                                editingLineIndex = idx
+                                activeSheet = .editLine(idx)
                             }
                         )
                     case .preview:
@@ -110,8 +108,7 @@ struct EditorRootView: View {
                         audioPlayer: audioPlayer,
                         skipSeconds: viewModel.skipIntervalSeconds,
                         onPickAudio: {
-                            importTarget = .audio
-                            isShowingImporter = true
+                            activeSheet = .pickAudio
                         }
                     )
                 }
@@ -130,16 +127,14 @@ struct EditorRootView: View {
                     Menu {
                         if !isEmbeddedMode {
                             Button {
-                                importTarget = .audio
-                                isShowingImporter = true
+                                activeSheet = .pickAudio
                             } label: {
                                 Label("Mở tệp nhạc (MP3/M4A/FLAC/WAV)", systemImage: "music.note")
                             }
                         }
 
                         Button {
-                            importTarget = .lyrics
-                            isShowingImporter = true
+                            activeSheet = .pickLyrics
                         } label: {
                             Label("Nhập từ tệp .LRC / .TXT", systemImage: "doc.text")
                         }
@@ -170,7 +165,7 @@ struct EditorRootView: View {
                         }
 
                         Button {
-                            isShowingSettings = true
+                            activeSheet = .settings
                         } label: {
                             Label("Cài đặt & Metadata", systemImage: "slider.horizontal.3")
                         }
@@ -197,7 +192,7 @@ struct EditorRootView: View {
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
-                        isShowingSettings = true
+                        activeSheet = .settings
                     } label: {
                         Image(systemName: "gearshape")
                     }
@@ -221,28 +216,68 @@ struct EditorRootView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $isShowingImporter,
-                allowedContentTypes: allowedImportTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    switch importTarget {
-                    case .audio:
-                        Task {
-                            await audioPlayer.loadAudio(from: url)
-                            if let track = audioPlayer.trackInfo {
-                                viewModel.prefillMetadataIfEmpty(from: track)
-                                viewModel.showBanner("Đã tải: \(track.fileName)")
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .pickAudio:
+                    DocumentOpenPicker(
+                        contentTypes: UTType.supportedAudioPickerTypes,
+                        allowsMultipleSelection: false,
+                        asCopy: true,
+                        onPicked: { urls in
+                            activeSheet = nil
+                            guard let url = urls.first else { return }
+                            Task {
+                                await audioPlayer.loadAudio(from: url)
+                                if let track = audioPlayer.trackInfo {
+                                    viewModel.prefillMetadataIfEmpty(from: track)
+                                    viewModel.showBanner("Đã tải: \(track.fileName)")
+                                }
                             }
+                        },
+                        onCancel: {
+                            activeSheet = nil
                         }
-                    case .lyrics:
-                        viewModel.importLyricsFile(from: url)
+                    )
+                    .ignoresSafeArea()
+
+                case .pickLyrics:
+                    DocumentOpenPicker(
+                        contentTypes: UTType.supportedLyricsPickerTypes,
+                        allowsMultipleSelection: false,
+                        asCopy: true,
+                        onPicked: { urls in
+                            activeSheet = nil
+                            guard let url = urls.first else { return }
+                            viewModel.importLyricsFile(from: url)
+                        },
+                        onCancel: {
+                            activeSheet = nil
+                        }
+                    )
+                    .ignoresSafeArea()
+
+                case .settings:
+                    EditorSettingsSheet(viewModel: viewModel)
+
+                case .editLine(let idx):
+                    if viewModel.lines.indices.contains(idx) {
+                        LineEditSheet(
+                            line: viewModel.lines[idx],
+                            isHourLong: audioPlayer.isHourLong,
+                            maxDurationMs: audioPlayer.durationMs > 0 ? audioPlayer.durationMs : nil,
+                            onSave: { timeText, bodyText in
+                                let err = viewModel.updateLine(at: idx, timeText: timeText, bodyText: bodyText)
+                                if err == nil {
+                                    activeSheet = nil
+                                }
+                                return err
+                            },
+                            onRemove: {
+                                viewModel.removeLine(at: idx)
+                                activeSheet = nil
+                            }
+                        )
                     }
-                case .failure(let error):
-                    viewModel.showBanner("Không thể chọn tệp: \(error.localizedDescription)")
                 }
             }
             .fileExporter(
@@ -257,34 +292,6 @@ struct EditorRootView: View {
                     viewModel.showBanner("Đã lưu \(url.lastPathComponent)")
                 case .failure(let error):
                     viewModel.showBanner("Lỗi lưu tệp: \(error.localizedDescription)")
-                }
-            }
-            .sheet(isPresented: $isShowingSettings) {
-                EditorSettingsSheet(viewModel: viewModel)
-            }
-            .sheet(
-                isPresented: Binding(
-                    get: { editingLineIndex != nil },
-                    set: { if !$0 { editingLineIndex = nil } }
-                )
-            ) {
-                if let idx = editingLineIndex, viewModel.lines.indices.contains(idx) {
-                    LineEditSheet(
-                        line: viewModel.lines[idx],
-                        isHourLong: audioPlayer.isHourLong,
-                        maxDurationMs: audioPlayer.durationMs > 0 ? audioPlayer.durationMs : nil,
-                        onSave: { timeText, bodyText in
-                            let err = viewModel.updateLine(at: idx, timeText: timeText, bodyText: bodyText)
-                            if err == nil {
-                                editingLineIndex = nil
-                            }
-                            return err
-                        },
-                        onRemove: {
-                            viewModel.removeLine(at: idx)
-                            editingLineIndex = nil
-                        }
-                    )
                 }
             }
         }
@@ -308,8 +315,7 @@ struct EditorRootView: View {
                 .clipShape(Capsule())
             } else {
                 Button {
-                    importTarget = .audio
-                    isShowingImporter = true
+                    activeSheet = .pickAudio
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: audioPlayer.isLoaded ? "music.note" : "plus.circle")

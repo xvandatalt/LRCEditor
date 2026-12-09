@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Unified lyrics search sheet supporting BOTH:
+/// Unified lyrics search sheet supporting 3 sources:
 /// - **LRCLIB (`lrclib.net`)**: synced `.lrc` & plain lyrics
-/// - **Genius (`genius.com`)**: plain (unsynced) lyrics with optional `[Verse]`/`[Chorus]` stripping
+/// - **Genius (`genius.com` / official `api.genius.com` with optional Bearer token)**: plain lyrics + Romanized prioritization
+/// - **Lyrics.ovh (`api.lyrics.ovh`)**: free, zero-key plain lyrics fallback
 /// Compatible with iOS 15.0+.
 struct LrcLibSearchSheet: View {
     let targetDurationSeconds: Double?
@@ -12,12 +13,14 @@ struct LrcLibSearchSheet: View {
     private enum LyricsProvider: String, CaseIterable, Identifiable {
         case lrclib
         case genius
+        case lyricsOvh
 
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .lrclib: return "LRCLIB (LRC)"
-            case .genius: return "Genius (Lời thô)"
+            case .lrclib: return "LRCLIB"
+            case .genius: return "Genius"
+            case .lyricsOvh: return "Lyrics.ovh"
             }
         }
     }
@@ -44,11 +47,13 @@ struct LrcLibSearchSheet: View {
     private enum ActivePreviewSheet: Identifiable {
         case lrclib(LrcLibTrack)
         case genius(GeniusLoadedPreview)
+        case geniusTokenConfig
 
         var id: String {
             switch self {
             case .lrclib(let t): return "lrclib_\(t.id)"
             case .genius(let g): return "genius_\(g.id)"
+            case .geniusTokenConfig: return "geniusTokenConfig"
             }
         }
     }
@@ -74,6 +79,14 @@ struct LrcLibSearchSheet: View {
     @State private var geniusError: String? = nil
     @State private var geniusErrorFallbackURL: URL? = nil
     @State private var geniusResults: [GeniusSongResult] = []
+    @State private var preferRomanization: Bool = false
+    @State private var hasGeniusToken: Bool = !GeniusClient.savedAccessToken.isEmpty
+
+    // Lyrics.ovh state
+    @State private var isLoadingOvh: Bool = false
+    @State private var hasSearchedOvh: Bool = false
+    @State private var ovhError: String? = nil
+    @State private var ovhLyrics: String? = nil
 
     @State private var activePreview: ActivePreviewSheet? = nil
 
@@ -88,6 +101,7 @@ struct LrcLibSearchSheet: View {
         let cleanTrack = initialTrackName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = initialArtistName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAlbum = initialAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedTrack = TrackTitleCleaner.strippedTitle(cleanTrack)
 
         self.targetDurationSeconds = targetDurationSeconds
         self.onSelectLyrics = onSelectLyrics
@@ -95,7 +109,7 @@ struct LrcLibSearchSheet: View {
 
         let startInFreeText = cleanTrack.isEmpty && cleanArtist.isEmpty
         _searchMode = State(initialValue: startInFreeText ? .freeText : .metadata)
-        _freeQuery = State(initialValue: [cleanTrack, cleanArtist].filter { !$0.isEmpty }.joined(separator: " "))
+        _freeQuery = State(initialValue: [strippedTrack, cleanArtist].filter { !$0.isEmpty }.joined(separator: " "))
         _trackName = State(initialValue: cleanTrack)
         _artistName = State(initialValue: cleanArtist)
         _albumName = State(initialValue: cleanAlbum)
@@ -107,11 +121,7 @@ struct LrcLibSearchSheet: View {
                 VStack(spacing: 0) {
                     providerAndSearchControls
                     Divider()
-                    if provider == .lrclib {
-                        lrcLibResultsSection
-                    } else {
-                        geniusResultsSection
-                    }
+                    resultsBody
                 }
                 .background(Color(.systemGroupedBackground).ignoresSafeArea())
 
@@ -127,43 +137,40 @@ struct LrcLibSearchSheet: View {
                         onDismiss()
                     }
                 }
-            }
-            .sheet(item: $activePreview) { preview in
-                switch preview {
-                case .lrclib(let track):
-                    LrcLibPreviewSheet(
-                        track: track,
-                        onApplySynced: { synced in
-                            activePreview = nil
-                            onSelectLyrics(synced, true, "LRCLIB · \(track.displayTrackName)")
-                        },
-                        onApplyPlain: { plain in
-                            activePreview = nil
-                            onSelectLyrics(plain, false, "LRCLIB · \(track.displayTrackName)")
-                        },
-                        onClose: {
-                            activePreview = nil
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if provider == .genius {
+                        Button {
+                            activePreview = .geniusTokenConfig
+                        } label: {
+                            Image(systemName: hasGeniusToken ? "key.fill" : "key")
+                                .foregroundColor(hasGeniusToken ? .green : .accentColor)
                         }
-                    )
-                case .genius(let loaded):
-                    GeniusLyricsPreviewSheet(
-                        song: loaded.song,
-                        rawLyrics: loaded.rawLyrics,
-                        onApply: { finalLyrics in
-                            activePreview = nil
-                            onSelectLyrics(finalLyrics, false, "Genius · \(loaded.song.title)")
-                        },
-                        onClose: {
-                            activePreview = nil
-                        }
-                    )
+                        .accessibilityLabel("Cấu hình Genius API Token")
+                    }
                 }
             }
+            .sheet(item: $activePreview) { preview in
+                previewSheetContent(for: preview)
+            }
             .onChange(of: provider) { newProvider in
-                if newProvider == .genius && !hasSearchedGenius && !effectiveGeniusQuery.isEmpty {
+                switch newProvider {
+                case .lrclib:
+                    if !hasSearchedLrcLib && (!trackName.isEmpty || !freeQuery.isEmpty) {
+                        Task { await runLrcLibSearch() }
+                    }
+                case .genius:
+                    if !hasSearchedGenius && !effectiveGeniusQuery.isEmpty {
+                        Task { await runGeniusSearch() }
+                    }
+                case .lyricsOvh:
+                    if !hasSearchedOvh && !artistName.isEmpty && !trackName.isEmpty {
+                        Task { await runLyricsOvhFetch() }
+                    }
+                }
+            }
+            .onChange(of: preferRomanization) { _ in
+                if provider == .genius && hasSearchedGenius && !effectiveGeniusQuery.isEmpty {
                     Task { await runGeniusSearch() }
-                } else if newProvider == .lrclib && !hasSearchedLrcLib && (!trackName.isEmpty || !freeQuery.isEmpty) {
-                    Task { await runLrcLibSearch() }
                 }
             }
             .task {
@@ -175,10 +182,66 @@ struct LrcLibSearchSheet: View {
         .navigationViewStyle(.stack)
     }
 
+    @ViewBuilder
+    private var resultsBody: some View {
+        switch provider {
+        case .lrclib:
+            lrcLibResultsSection
+        case .genius:
+            geniusResultsSection
+        case .lyricsOvh:
+            lyricsOvhResultsSection
+        }
+    }
+
+    @ViewBuilder
+    private func previewSheetContent(for preview: ActivePreviewSheet) -> some View {
+        switch preview {
+        case .lrclib(let track):
+            LrcLibPreviewSheet(
+                track: track,
+                onApplySynced: { synced in
+                    activePreview = nil
+                    onSelectLyrics(synced, true, "LRCLIB · \(track.displayTrackName)")
+                },
+                onApplyPlain: { plain in
+                    activePreview = nil
+                    onSelectLyrics(plain, false, "LRCLIB · \(track.displayTrackName)")
+                },
+                onClose: {
+                    activePreview = nil
+                }
+            )
+        case .genius(let loaded):
+            GeniusLyricsPreviewSheet(
+                song: loaded.song,
+                rawLyrics: loaded.rawLyrics,
+                onApply: { finalLyrics in
+                    activePreview = nil
+                    onSelectLyrics(finalLyrics, false, "Genius · \(loaded.song.title)")
+                },
+                onClose: {
+                    activePreview = nil
+                }
+            )
+        case .geniusTokenConfig:
+            GeniusTokenConfigSheet(
+                onSaved: {
+                    hasGeniusToken = !GeniusClient.savedAccessToken.isEmpty
+                    activePreview = nil
+                },
+                onClose: {
+                    activePreview = nil
+                }
+            )
+        }
+    }
+
     private var effectiveGeniusQuery: String {
         let q = freeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !q.isEmpty { return q }
-        return [trackName, artistName]
+        let stripped = TrackTitleCleaner.strippedTitle(trackName)
+        return [stripped, artistName]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
@@ -195,10 +258,13 @@ struct LrcLibSearchSheet: View {
             }
             .pickerStyle(.segmented)
 
-            if provider == .lrclib {
+            switch provider {
+            case .lrclib:
                 lrcLibSearchInputs
-            } else {
+            case .genius:
                 geniusSearchInputs
+            case .lyricsOvh:
+                lyricsOvhSearchInputs
             }
         }
         .padding(.horizontal, 14)
@@ -207,14 +273,12 @@ struct LrcLibSearchSheet: View {
 
     private var lrcLibSearchInputs: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Picker("Kiểu tìm", selection: $searchMode) {
-                    ForEach(SearchMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+            Picker("Kiểu tìm", selection: $searchMode) {
+                ForEach(SearchMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
                 }
-                .pickerStyle(.segmented)
             }
+            .pickerStyle(.segmented)
 
             if searchMode == .freeText {
                 searchQueryBar(placeholder: "Nhập tên bài hát, nghệ sĩ...", text: $freeQuery) {
@@ -258,24 +322,68 @@ struct LrcLibSearchSheet: View {
 
     private var geniusSearchInputs: some View {
         VStack(spacing: 8) {
-            searchQueryBar(placeholder: "Nhập tên bài hát, nghệ sĩ trên Genius...", text: $freeQuery) {
+            searchQueryBar(placeholder: "Tên bài hát, nghệ sĩ trên Genius...", text: $freeQuery) {
                 Task { await runGeniusSearch() }
             }
 
-            HStack {
-                Text("Lời không có timestamp từ genius.com")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+            HStack(spacing: 8) {
+                Toggle(isOn: $preferRomanization) {
+                    Text("Ưu tiên Romanized")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.small)
+
+                if hasGeniusToken {
+                    Text("API Token")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.16))
+                        .foregroundColor(.green)
+                        .cornerRadius(5)
+                }
+
                 Spacer()
+
                 Button {
                     Task { await runGeniusSearch() }
                 } label: {
-                    Label("Tìm Genius", systemImage: "magnifyingglass")
+                    Label("Tìm", systemImage: "magnifyingglass")
                         .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(isLoadingGenius || isFetchingGeniusLyrics)
+            }
+        }
+    }
+
+    private var lyricsOvhSearchInputs: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 7) {
+                compactField(placeholder: "Nghệ sĩ (bắt buộc)", text: $artistName) {
+                    Task { await runLyricsOvhFetch() }
+                }
+                compactField(placeholder: "Tên bài hát (bắt buộc)", text: $trackName) {
+                    Task { await runLyricsOvhFetch() }
+                }
+            }
+
+            HStack {
+                Text("Lời thô công khai, không cần API key")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button {
+                    Task { await runLyricsOvhFetch() }
+                } label: {
+                    Label("Tải lời", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isLoadingOvh)
             }
         }
     }
@@ -335,7 +443,7 @@ struct LrcLibSearchSheet: View {
             } else if lrcLibResults.isEmpty {
                 emptyState(
                     hasSearched: hasSearchedLrcLib,
-                    hint: "Không thấy bản LRC? Thử chuyển sang tab Genius (Lời thô) ở phía trên."
+                    hint: "Không thấy bản LRC? Thử chuyển sang tab Genius hoặc Lyrics.ovh để lấy lời thô."
                 )
             } else {
                 ScrollView {
@@ -471,7 +579,7 @@ struct LrcLibSearchSheet: View {
             } else if geniusResults.isEmpty {
                 emptyState(
                     hasSearched: hasSearchedGenius,
-                    hint: "Mẹo: nhập ngắn gọn Tên bài + Nghệ sĩ (bỏ chữ Official, Remix, Lyrics)."
+                    hint: "Mẹo: rút gọn từ khóa hoặc thử tab Lyrics.ovh."
                 )
             } else {
                 ScrollView {
@@ -515,10 +623,21 @@ struct LrcLibSearchSheet: View {
                 .cornerRadius(8)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(song.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
+                        if song.isRomanization {
+                            Text("Romanized")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.purple.opacity(0.16))
+                                .foregroundColor(.purple)
+                                .cornerRadius(4)
+                        }
+                    }
                     Text(song.artistNames)
                         .font(.caption.weight(.medium))
                         .foregroundColor(.secondary)
@@ -555,6 +674,49 @@ struct LrcLibSearchSheet: View {
         .padding(12)
         .background(Color(.secondarySystemGroupedBackground))
         .cornerRadius(12)
+    }
+
+    // MARK: - Lyrics.ovh Results
+
+    private var lyricsOvhResultsSection: some View {
+        Group {
+            if isLoadingOvh {
+                loadingState("Đang tải lời từ Lyrics.ovh...")
+            } else if let ovhError {
+                errorState(message: ovhError, fallbackURL: nil) {
+                    Task { await runLyricsOvhFetch() }
+                }
+            } else if let lyrics = ovhLyrics {
+                VStack(spacing: 0) {
+                    ScrollView {
+                        Text(lyrics)
+                            .font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }
+
+                    Divider()
+
+                    Button {
+                        let label = "Lyrics.ovh · \(TrackTitleCleaner.strippedTitle(trackName))"
+                        onSelectLyrics(lyrics, false, label)
+                    } label: {
+                        Label("Áp dụng lời thô (Lyrics.ovh)", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(14)
+                    .background(Color(.secondarySystemGroupedBackground))
+                }
+            } else {
+                emptyState(
+                    hasSearched: hasSearchedOvh,
+                    hint: "Nhập chính xác Nghệ sĩ + Tên bài hát rồi bấm Tải lời."
+                )
+            }
+        }
     }
 
     // MARK: - Shared States & Helpers
@@ -703,7 +865,11 @@ struct LrcLibSearchSheet: View {
         geniusErrorFallbackURL = nil
 
         do {
-            geniusResults = try await GeniusClient.searchSongs(query: q)
+            geniusResults = try await GeniusClient.searchSongs(
+                query: q,
+                preferredTitle: trackName,
+                preferRomanization: preferRomanization
+            )
             hasSearchedGenius = true
         } catch {
             geniusError = error.localizedDescription
@@ -731,6 +897,79 @@ struct LrcLibSearchSheet: View {
             geniusError = error.localizedDescription
             geniusErrorFallbackURL = song.url
         }
+    }
+
+    private func runLyricsOvhFetch() async {
+        isLoadingOvh = true
+        ovhError = nil
+        ovhLyrics = nil
+
+        do {
+            ovhLyrics = try await LyricsOvhClient.fetchLyrics(artist: artistName, title: trackName)
+            hasSearchedOvh = true
+        } catch {
+            ovhError = error.localizedDescription
+            hasSearchedOvh = true
+        }
+
+        isLoadingOvh = false
+    }
+}
+
+/// Optional settings sheet allowing the user to configure their official Genius Client Access Token
+/// (created free at https://genius.com/api-clients per https://docs.genius.com).
+private struct GeniusTokenConfigSheet: View {
+    let onSaved: () -> Void
+    let onClose: () -> Void
+
+    @State private var tokenInput: String = GeniusClient.savedAccessToken
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(
+                    header: Text("Genius Client Access Token (tùy chọn)"),
+                    footer: Text("Khi nhập token chính thức từ genius.com/api-clients, app sẽ tìm bài qua API chuẩn api.genius.com/search với Authorization: Bearer.")
+                ) {
+                    SecureField("Dán Client Access Token...", text: $tokenInput)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+
+                    if let apiURL = URL(string: "https://genius.com/api-clients") {
+                        Link(destination: apiURL) {
+                            Label("Tạo token miễn phí trên genius.com/api-clients", systemImage: "safari")
+                        }
+                    }
+                }
+
+                if !GeniusClient.savedAccessToken.isEmpty {
+                    Section {
+                        Button("Xóa token đã lưu", role: .destructive) {
+                            tokenInput = ""
+                            GeniusClient.savedAccessToken = ""
+                            onSaved()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Genius API Token")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Hủy") {
+                        onClose()
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Lưu") {
+                        GeniusClient.savedAccessToken = tokenInput
+                        onSaved()
+                    }
+                    .font(.body.weight(.semibold))
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
     }
 }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Song search result returned by Genius public web search endpoint.
+/// Song search result returned by Genius public search or official Genius API (`docs.genius.com`).
 struct GeniusSongResult: Identifiable, Equatable {
     let id: Int
     let title: String
@@ -9,6 +9,11 @@ struct GeniusSongResult: Identifiable, Equatable {
     let thumbnailURL: URL?
     let releaseDateDisplay: String?
     let lyricsState: String?
+
+    var isRomanization: Bool {
+        artistNames.caseInsensitiveCompare("Genius Romanizations") == .orderedSame
+            || artistNames.localizedCaseInsensitiveContains("Genius Romanizations")
+    }
 }
 
 enum GeniusError: LocalizedError {
@@ -40,10 +45,32 @@ enum GeniusError: LocalizedError {
 /// Pure-Swift client for searching songs on Genius and extracting plain (unsynced) lyrics
 /// from `data-lyrics-container="true"` blocks. Compatible with iOS 15.0+.
 enum GeniusClient {
+    static let accessTokenDefaultsKey = "genius_official_client_access_token"
+
     private static let mobileUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
+    static var savedAccessToken: String {
+        get { (UserDefaults.standard.string(forKey: accessTokenDefaultsKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: accessTokenDefaultsKey)
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: accessTokenDefaultsKey)
+            }
+        }
+    }
+
     // MARK: - Search DTOs
+
+    private struct OfficialSearchResponse: Decodable {
+        let response: OfficialSearchBody?
+    }
+
+    private struct OfficialSearchBody: Decodable {
+        let hits: [SearchHit]?
+    }
 
     private struct MultiSearchResponse: Decodable {
         let response: MultiSearchBody?
@@ -83,19 +110,110 @@ enum GeniusClient {
 
     // MARK: - Public API
 
-    /// Searches Genius songs via the public web search endpoint (no API key required).
-    static func searchSongs(query: String) async throws -> [GeniusSongResult] {
+    /// Searches Genius songs.
+    /// - If the user configured an official Genius API Client Access Token (`https://genius.com/api-clients`),
+    ///   uses the documented endpoint `GET https://api.genius.com/search?q=...` with `Authorization: Bearer <token>`.
+    /// - Otherwise falls back to Genius's public web search `https://genius.com/api/search/multi?q=...`.
+    /// Ranks hits matching `strippedTitle` first and optionally prioritizes `Genius Romanizations`.
+    static func searchSongs(
+        query: String,
+        preferredTitle: String = "",
+        preferRomanization: Bool = false
+    ) async throws -> [GeniusSongResult] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             throw GeniusError.emptyQuery
         }
 
+        let token = savedAccessToken
+        var results: [GeniusSongResult]
+        if !token.isEmpty {
+            results = try await searchViaOfficialAPI(query: clean, bearerToken: token)
+        } else {
+            results = try await searchViaPublicWeb(query: clean)
+        }
+
+        // If no results and query contains parentheticals / "- Remastered", retry with stripped query
+        if results.isEmpty {
+            let strippedQuery = TrackTitleCleaner.strippedTitle(clean)
+            if strippedQuery != clean && !strippedQuery.isEmpty {
+                if !token.isEmpty {
+                    results = try await searchViaOfficialAPI(query: strippedQuery, bearerToken: token)
+                } else {
+                    results = try await searchViaPublicWeb(query: strippedQuery)
+                }
+            }
+        }
+
+        return rankResults(
+            results,
+            strippedTitle: TrackTitleCleaner.strippedTitle(preferredTitle.isEmpty ? clean : preferredTitle),
+            preferRomanization: preferRomanization
+        )
+    }
+
+    private static func rankResults(
+        _ items: [GeniusSongResult],
+        strippedTitle: String,
+        preferRomanization: Bool
+    ) -> [GeniusSongResult] {
+        let cleanTitle = strippedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !items.isEmpty else { return [] }
+
+        return items.enumerated().sorted { lhs, rhs in
+            let lMatch = !cleanTitle.isEmpty && lhs.element.title.localizedCaseInsensitiveContains(cleanTitle)
+            let rMatch = !cleanTitle.isEmpty && rhs.element.title.localizedCaseInsensitiveContains(cleanTitle)
+
+            if preferRomanization {
+                let lRom = lMatch && lhs.element.isRomanization
+                let rRom = rMatch && rhs.element.isRomanization
+                if lRom != rRom { return lRom }
+            }
+
+            if lMatch != rMatch {
+                return lMatch
+            }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
+    }
+
+    private static func searchViaOfficialAPI(query: String, bearerToken: String) async throws -> [GeniusSongResult] {
+        guard var components = URLComponents(string: "https://api.genius.com/search") else {
+            throw GeniusError.invalidURL
+        }
+        components.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = components.url else {
+            throw GeniusError.invalidURL
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw GeniusError.invalidResponse
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw GeniusError.httpStatus(http.statusCode)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw GeniusError.httpStatus(http.statusCode)
+        }
+
+        let decoded = try JSONDecoder().decode(OfficialSearchResponse.self, from: data)
+        let hits = decoded.response?.hits ?? []
+        return mapHits(hits)
+    }
+
+    private static func searchViaPublicWeb(query: String) async throws -> [GeniusSongResult] {
         guard var components = URLComponents(string: "https://genius.com/api/search/multi") else {
             throw GeniusError.invalidURL
         }
         components.queryItems = [
             URLQueryItem(name: "per_page", value: "10"),
-            URLQueryItem(name: "q", value: clean)
+            URLQueryItem(name: "q", value: query)
         ]
         guard let url = components.url else {
             throw GeniusError.invalidURL
@@ -122,9 +240,7 @@ enum GeniusClient {
         let decoded = try JSONDecoder().decode(MultiSearchResponse.self, from: data)
         let sections = decoded.response?.sections ?? []
 
-        var seenIds = Set<Int>()
-        var results: [GeniusSongResult] = []
-
+        var allHits: [SearchHit] = []
         for section in sections {
             let sectionType = section.type ?? ""
             guard sectionType == "song" || sectionType == "top_hit" else { continue }
@@ -132,40 +248,50 @@ enum GeniusClient {
                 if sectionType == "top_hit", let hitType = hit.type, hitType != "song" {
                     continue
                 }
-                guard let item = hit.result, let id = item.id, !seenIds.contains(id) else {
-                    continue
-                }
-
-                let songURLString: String?
-                if let direct = item.url, !direct.isEmpty {
-                    songURLString = direct
-                } else if let path = item.path, !path.isEmpty {
-                    songURLString = "https://genius.com\(path)"
-                } else {
-                    songURLString = nil
-                }
-
-                guard let urlStr = songURLString, let songURL = URL(string: urlStr) else {
-                    continue
-                }
-
-                let title = (item.title_with_featured ?? item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let artist = (item.artist_names ?? item.primary_artist?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let thumb = (item.song_art_image_thumbnail_url ?? item.header_image_thumbnail_url).flatMap { URL(string: $0) }
-
-                seenIds.insert(id)
-                results.append(
-                    GeniusSongResult(
-                        id: id,
-                        title: title.isEmpty ? "Không rõ tên bài" : title,
-                        artistNames: artist.isEmpty ? "Không rõ nghệ sĩ" : artist,
-                        url: songURL,
-                        thumbnailURL: thumb,
-                        releaseDateDisplay: item.release_date_for_display,
-                        lyricsState: item.lyrics_state
-                    )
-                )
+                allHits.append(hit)
             }
+        }
+        return mapHits(allHits)
+    }
+
+    private static func mapHits(_ hits: [SearchHit]) -> [GeniusSongResult] {
+        var seenIds = Set<Int>()
+        var results: [GeniusSongResult] = []
+
+        for hit in hits {
+            guard let item = hit.result, let id = item.id, !seenIds.contains(id) else {
+                continue
+            }
+
+            let songURLString: String?
+            if let direct = item.url, !direct.isEmpty {
+                songURLString = direct
+            } else if let path = item.path, !path.isEmpty {
+                songURLString = "https://genius.com\(path)"
+            } else {
+                songURLString = nil
+            }
+
+            guard let urlStr = songURLString, let songURL = URL(string: urlStr) else {
+                continue
+            }
+
+            let title = (item.title_with_featured ?? item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let artist = (item.artist_names ?? item.primary_artist?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let thumb = (item.song_art_image_thumbnail_url ?? item.header_image_thumbnail_url).flatMap { URL(string: $0) }
+
+            seenIds.insert(id)
+            results.append(
+                GeniusSongResult(
+                    id: id,
+                    title: title.isEmpty ? "Không rõ tên bài" : title,
+                    artistNames: artist.isEmpty ? "Không rõ nghệ sĩ" : artist,
+                    url: songURL,
+                    thumbnailURL: thumb,
+                    releaseDateDisplay: item.release_date_for_display,
+                    lyricsState: item.lyrics_state
+                )
+            )
         }
 
         return results

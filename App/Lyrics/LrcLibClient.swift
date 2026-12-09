@@ -212,9 +212,10 @@ enum LrcLibClient {
                 )) ?? []
             }
 
-            // Relaxed fallback if structured search returned nothing
+            // Relaxed fallback using stripped track title (removes "(feat. ...)", "- Remastered", etc.)
             if list.isEmpty {
-                let combined = [cleanTrack, cleanArtist]
+                let stripped = TrackTitleCleaner.strippedTitle(cleanTrack)
+                let combined = [stripped, cleanArtist]
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                 if !combined.isEmpty {

@@ -188,7 +188,7 @@ struct EditorRootView: View {
             Button {
                 activeSheet = .searchLrcLib
             } label: {
-                Label("Tìm lời trên LRCLIB", systemImage: "magnifyingglass")
+                Label("Tìm lời online (LRCLIB · Genius)", systemImage: "magnifyingglass")
             }
 
             Button {
@@ -323,7 +323,7 @@ struct EditorRootView: View {
             initialArtistName: initArtist,
             initialAlbumName: initAlbum,
             targetDurationSeconds: durationSecs,
-            onSelectLyrics: { lyrics, isSynced, sourceTrack in
+            onSelectLyrics: { lyrics, isSynced, sourceLabel in
                 activeSheet = nil
                 viewModel.loadRawLyricsText(
                     lyrics,
@@ -331,7 +331,7 @@ struct EditorRootView: View {
                     autoSelectMode: true
                 )
                 let kind = isSynced ? "LRC đồng bộ" : "lời thô"
-                viewModel.showBanner("Đã tải \(kind) (\(sourceTrack.displayTrackName))")
+                viewModel.showBanner("Đã tải \(kind) (\(sourceLabel))")
             },
             onDismiss: {
                 activeSheet = nil

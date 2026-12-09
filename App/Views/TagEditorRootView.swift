@@ -288,11 +288,11 @@ struct TagEditorRootView: View {
             initialArtistName: initArtist,
             initialAlbumName: initAlbum,
             targetDurationSeconds: durationSecs,
-            onSelectLyrics: { lyrics, isSynced, sourceTrack in
+            onSelectLyrics: { lyrics, isSynced, sourceLabel in
                 activeSheet = nil
                 tagVM.applyLyricsFromEditor(lyrics)
                 let kind = isSynced ? "LRC đồng bộ" : "lời thô"
-                tagVM.showBanner("Đã tải \(kind) (\(sourceTrack.displayTrackName)) — bấm Lưu để xuất tệp")
+                tagVM.showBanner("Đã tải \(kind) (\(sourceLabel)) — bấm Lưu để xuất tệp")
             },
             onDismiss: {
                 activeSheet = nil
@@ -753,7 +753,7 @@ struct TagEditorRootView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.caption.weight(.semibold))
-                    Text("Tải lời từ LRCLIB")
+                    Text("Tải lời online (LRCLIB · Genius)")
                         .font(.caption.weight(.semibold))
                     Spacer()
                 }

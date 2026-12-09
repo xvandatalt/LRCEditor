@@ -38,7 +38,7 @@ struct SimpleLyricsView: View {
                     Button {
                         onSearchLrcLib()
                     } label: {
-                        Label("Tải LRCLIB", systemImage: "magnifyingglass")
+                        Label("Tải lời online", systemImage: "magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
 

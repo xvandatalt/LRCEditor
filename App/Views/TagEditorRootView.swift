@@ -32,6 +32,7 @@ struct TagEditorRootView: View {
         case batchTrackList
         case exportUpdatedAudio
         case searchLrcLib
+        case searchOnlineMetadata(artworkFocus: Bool)
 
         var id: String {
             switch self {
@@ -42,6 +43,7 @@ struct TagEditorRootView: View {
             case .batchTrackList: return "batchList"
             case .exportUpdatedAudio: return "exportAudio"
             case .searchLrcLib: return "searchLrcLib"
+            case .searchOnlineMetadata(let artFocus): return "searchMeta_\(artFocus)"
             }
         }
     }
@@ -226,7 +228,45 @@ struct TagEditorRootView: View {
 
         case .searchLrcLib:
             makeLrcLibSearchSheet()
+
+        case .searchOnlineMetadata(let artworkFocus):
+            makeOnlineMetadataSearchSheet(artworkFocus: artworkFocus)
         }
+    }
+
+    private func makeOnlineMetadataSearchSheet(artworkFocus: Bool) -> some View {
+        let track = tagVM.primaryTrack
+        let draftTitle = tagVM.draftFields.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origTitle = track?.originalTags.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let titlePart = !draftTitle.isEmpty
+            ? draftTitle
+            : (!origTitle.isEmpty ? origTitle : (track?.url.deletingPathExtension().lastPathComponent ?? ""))
+
+        let draftArtist = tagVM.draftFields.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistPart = !draftArtist.isEmpty
+            ? draftArtist
+            : (track?.originalTags.artist.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+
+        let initialQuery = [titlePart, artistPart]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        let durationSecs: Double? = (track?.durationMs ?? 0) > 0
+            ? Double(track?.durationMs ?? 0) / 1000.0
+            : nil
+
+        return MetadataSearchSheet(
+            initialQuery: initialQuery,
+            targetDurationSeconds: durationSecs,
+            artworkFocus: artworkFocus,
+            onApply: { meta, artworkData, mode in
+                activeSheet = nil
+                tagVM.applyOnlineMetadata(meta, artworkData: artworkData, mode: mode)
+            },
+            onDismiss: {
+                activeSheet = nil
+            }
+        )
     }
 
     private func makeLrcLibSearchSheet() -> some View {
@@ -325,6 +365,12 @@ struct TagEditorRootView: View {
                     } label: {
                         Label("Xem danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
                     }
+                }
+
+                Button {
+                    activeSheet = .searchOnlineMetadata(artworkFocus: false)
+                } label: {
+                    Label("Tìm ảnh bìa & Metadata online...", systemImage: "magnifyingglass")
                 }
 
                 Button {
@@ -705,6 +751,11 @@ struct TagEditorRootView: View {
             HStack(spacing: 10) {
                 Menu {
                     Button {
+                        activeSheet = .searchOnlineMetadata(artworkFocus: true)
+                    } label: {
+                        Label("Tìm ảnh bìa online (iTunes / Deezer)", systemImage: "magnifyingglass")
+                    }
+                    Button {
                         activeSheet = .pickArtworkFromPhotos
                     } label: {
                         Label("Chọn từ Thư viện Ảnh", systemImage: "photo.on.rectangle")
@@ -832,8 +883,22 @@ struct TagEditorRootView: View {
 
     private var metadataFieldsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Thông tin Metadata")
-                .font(.headline)
+            HStack {
+                Text("Thông tin Metadata")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    activeSheet = .searchOnlineMetadata(artworkFocus: false)
+                } label: {
+                    Label("Tìm online", systemImage: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14))
+                        .foregroundColor(.accentColor)
+                        .cornerRadius(8)
+                }
+            }
 
             tagTextField(
                 label: "Tiêu đề (Title)",

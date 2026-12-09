@@ -224,6 +224,76 @@ final class TagEditorViewModel: ObservableObject {
         showBanner("Đã cập nhật lời bài hát vào nháp — bấm Lưu để ghi vào tệp")
     }
 
+    /// Applies online-fetched metadata and/or cover art into the current draft without writing to disk yet.
+    func applyOnlineMetadata(
+        _ meta: OnlineTrackMetadata,
+        artworkData: Data?,
+        mode: MetadataApplyMode
+    ) {
+        var appliedArtwork = false
+        var updatedFieldsCount = 0
+
+        let shouldApplyArtwork: Bool = {
+            switch mode {
+            case .artworkOnly, .allFieldsAndArtwork:
+                return true
+            case .fillEmptyFieldsOnly:
+                return displayArtworkData == nil
+            }
+        }()
+
+        if shouldApplyArtwork, let artworkData, let processed = ArtworkProcessor.process(imageData: artworkData) {
+            artworkState = .replaced(processed)
+            appliedArtwork = true
+        }
+
+        if mode != .artworkOnly {
+            let mappings: [(TagFieldKey, String)] = [
+                (.title, meta.title),
+                (.artist, meta.artist),
+                (.album, meta.album),
+                (.albumArtist, meta.albumArtist),
+                (.genre, meta.genre),
+                (.year, meta.year),
+                (.track, meta.trackNumber),
+                (.disc, meta.discNumber)
+            ]
+
+            for (key, value) in mappings {
+                let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                let existing = draftFields[key].trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if mode == .fillEmptyFieldsOnly && !existing.isEmpty {
+                    continue
+                }
+                if existing != clean {
+                    draftFields[key] = clean
+                    updatedFieldsCount += 1
+                }
+            }
+        }
+
+        switch mode {
+        case .artworkOnly:
+            if appliedArtwork {
+                showBanner("Đã tải ảnh bìa từ \(meta.source.title) (≤800px JPEG) — bấm Lưu để ghi vào tệp")
+            } else {
+                errorBanner = "Không thể xử lý ảnh bìa tải về."
+            }
+        case .fillEmptyFieldsOnly:
+            if appliedArtwork || updatedFieldsCount > 0 {
+                let artNote = appliedArtwork ? " + ảnh bìa" : ""
+                showBanner("Đã điền \(updatedFieldsCount) trường trống\(artNote) từ \(meta.source.title) — bấm Lưu để ghi")
+            } else {
+                showBanner("Tất cả các trường và ảnh bìa đều đã có dữ liệu")
+            }
+        case .allFieldsAndArtwork:
+            let artNote = appliedArtwork ? " + ảnh bìa" : ""
+            showBanner("Đã áp dụng \(updatedFieldsCount) trường\(artNote) từ \(meta.source.title) — bấm Lưu để ghi")
+        }
+    }
+
     /// Reverts all unsaved edits back to disk baseline.
     func revertAllChanges() {
         draftFields = baselineFields

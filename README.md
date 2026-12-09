@@ -8,7 +8,8 @@
 - **Đọc & ghi tag thật đa định dạng** bằng engine Rust `lofty` (`Native/TagEngineRust` → `TagEngine.xcframework`): **MP3 (ID3v2), FLAC, M4A/MP4/ALAC, OGG, OPUS, WAV, AIFF**.
 - **11 trường Metadata đầy đủ**: Title, Album, Artist, Album Artist, Composer, Genre, Lyricist, Comment (nhiều dòng), Track No, Disc No, Year.
 - **Chỉnh sửa hàng loạt (Batch Editing)**: chọn nhiều bài cùng lúc — trường có giá trị khác nhau tự để trống (*"Không đổi"*), khi lưu không ghi đè mất tag riêng của từng bài.
-- **Ảnh bìa Album**: đổi ảnh từ Thư viện Ảnh (`PHPickerViewController`, hỗ trợ iOS 15+) hoặc Files, xóa ảnh, hoàn tác; tự động chuẩn hóa EXIF, thu nhỏ tối đa **800×800 px** và nén **JPEG 90%**.
+- **Ảnh bìa Album**: đổi ảnh từ Thư viện Ảnh (`PHPickerViewController`, hỗ trợ iOS 15+), Files hoặc **tải trực tuyến độ phân giải cao từ Apple iTunes (VN/Quốc tế) & Deezer**; xóa ảnh, hoàn tác; tự động chuẩn hóa EXIF, thu nhỏ tối đa **800×800 px** và nén **JPEG 90%**.
+- **Tìm & điền Metadata tự động online**: tìm theo tên bài/nghệ sĩ trên **iTunes (VN/Quốc tế)** và **Deezer**, so khớp thời lượng (`±3s`), cho chọn *Áp dụng tất cả*, *Chỉ điền các trường trống* hoặc *Chỉ tải ảnh bìa*.
 - **Ghi tệp an toàn trên iOS Sandbox**: kiểm tra dung lượng trống `>= 1.2×` kích thước tệp, ghi trên bản sao tạm rồi thay thế atomic qua `NSFileCoordinator` (tự động đề xuất xuất bản sao qua `.fileExporter` nếu thư mục gốc chỉ đọc).
 
 ### 2. Màn hình theo yêu cầu — LRC Editor (`EditorRootView`)

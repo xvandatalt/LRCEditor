@@ -14,6 +14,7 @@
 ### 2. Màn hình theo yêu cầu — LRC Editor (`EditorRootView`)
 - Mở trực tiếp từ nút **"Chỉnh sửa Lời bài hát nhúng (LRC)"** trong Tag Editor (tự động nạp lời nhúng + nạp sẵn bài nhạc vào trình phát để gắn timestamp ngay), hoặc mở trình sửa tệp `.lrc` rời độc lập.
 - **3 chế độ**: **Thô (Simple)** · **Đồng bộ (Synced)** · **Xem trước (Preview Karaoke + A-B Repeat)**.
+- **Tìm & tải lời trực tiếp từ LRCLIB (`lrclib.net`)**: tự điền sẵn Tiêu đề/Nghệ sĩ/Album/Thời lượng để khớp chính xác (`/api/get`) hoặc tìm mở rộng (`/api/search`), xem trước và tải ngay lời đồng bộ `.lrc` hoặc lời thô vào Tag Editor / LRC Editor.
 - **Trình phát âm thanh offline** (`AVPlayer`): tốc độ `0.5×–2.0×`, tua `±skipSeconds`, tự giữ sáng màn hình khi phát, tự dừng khi ghi lại file nhạc.
 - **Bù độ trễ phản xạ mặc định `250 ms`** (tùy chỉnh `0–1000 ms`), dịch toàn bộ mốc thời gian (`-500 / -100 / +100 / +500 ms`), Undo/Redo, hỗ trợ đọc/xuất UTF-8 / UTF-16 BOM.
 

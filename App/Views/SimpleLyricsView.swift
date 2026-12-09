@@ -6,6 +6,7 @@ import UIKit
 struct SimpleLyricsView: View {
     @ObservedObject var viewModel: LrcEditorViewModel
     let onImportLyrics: () -> Void
+    let onSearchLrcLib: () -> Void
 
     @FocusState private var isEditorFocused: Bool
 
@@ -34,6 +35,13 @@ struct SimpleLyricsView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
+                    Button {
+                        onSearchLrcLib()
+                    } label: {
+                        Label("Tải LRCLIB", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+
                     Button {
                         onImportLyrics()
                     } label: {

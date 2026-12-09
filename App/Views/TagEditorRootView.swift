@@ -31,6 +31,7 @@ struct TagEditorRootView: View {
         case pickArtworkFromPhotos
         case batchTrackList
         case exportUpdatedAudio
+        case searchLrcLib
 
         var id: String {
             switch self {
@@ -40,6 +41,7 @@ struct TagEditorRootView: View {
             case .pickArtworkFromPhotos: return "pickArtPhotos"
             case .batchTrackList: return "batchList"
             case .exportUpdatedAudio: return "exportAudio"
+            case .searchLrcLib: return "searchLrcLib"
             }
         }
     }
@@ -221,7 +223,45 @@ struct TagEditorRootView: View {
                 }
             )
             .ignoresSafeArea()
+
+        case .searchLrcLib:
+            makeLrcLibSearchSheet()
         }
+    }
+
+    private func makeLrcLibSearchSheet() -> some View {
+        let track = tagVM.primaryTrack
+        let draftTitle = tagVM.draftFields.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origTitle = track?.originalTags.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initTitle = !draftTitle.isEmpty
+            ? draftTitle
+            : (!origTitle.isEmpty ? origTitle : (track?.url.deletingPathExtension().lastPathComponent ?? ""))
+
+        let draftArtist = tagVM.draftFields.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initArtist = draftArtist.isEmpty ? (track?.originalTags.artist ?? "") : draftArtist
+
+        let draftAlbum = tagVM.draftFields.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initAlbum = draftAlbum.isEmpty ? (track?.originalTags.album ?? "") : draftAlbum
+
+        let durationSecs: Double? = (track?.durationMs ?? 0) > 0
+            ? Double(track?.durationMs ?? 0) / 1000.0
+            : nil
+
+        return LrcLibSearchSheet(
+            initialTrackName: initTitle,
+            initialArtistName: initArtist,
+            initialAlbumName: initAlbum,
+            targetDurationSeconds: durationSecs,
+            onSelectLyrics: { lyrics, isSynced, sourceTrack in
+                activeSheet = nil
+                tagVM.applyLyricsFromEditor(lyrics)
+                let kind = isSynced ? "đồng bộ LRC" : "thô"
+                tagVM.showBanner("Đã tải lời \(kind) từ LRCLIB (\(sourceTrack.displayTrackName)) — bấm Lưu để ghi vào tệp")
+            },
+            onDismiss: {
+                activeSheet = nil
+            }
+        )
     }
 
     @ViewBuilder
@@ -718,52 +758,76 @@ struct TagEditorRootView: View {
     }
 
     private var embeddedLyricsCard: some View {
-        Button {
-            openEmbeddedLrcEditor()
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.accentColor.opacity(0.15))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: "waveform")
-                        .font(.title3.weight(.semibold))
-                        .foregroundColor(.accentColor)
-                }
+        VStack(spacing: 0) {
+            Button {
+                openEmbeddedLrcEditor()
+            } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.accentColor.opacity(0.15))
+                            .frame(width: 44, height: 44)
+                        Image(systemName: "waveform")
+                            .font(.title3.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Chỉnh sửa Lời bài hát nhúng (LRC)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Chỉnh sửa Lời bài hát nhúng (LRC)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
 
-                    HStack(spacing: 6) {
-                        Text(tagVM.embeddedLyricsSummary.badgeText)
-                            .font(.caption)
-                            .foregroundColor(tagVM.embeddedLyricsSummary.isSynced ? .green : .secondary)
+                        HStack(spacing: 6) {
+                            Text(tagVM.embeddedLyricsSummary.badgeText)
+                                .font(.caption)
+                                .foregroundColor(tagVM.embeddedLyricsSummary.isSynced ? .green : .secondary)
 
-                        if tagVM.lyricsEditedInSession {
-                            Text("• Đã sửa")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.orange)
+                            if tagVM.lyricsEditedInSession {
+                                Text("• Đã sửa")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.orange)
+                            }
                         }
                     }
+
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.secondary)
                 }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundColor(.secondary)
+                .padding(14)
             }
-            .padding(14)
-            .background(Color(.secondarySystemGroupedBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.accentColor.opacity(0.28), lineWidth: 1)
-            )
-            .cornerRadius(14)
+            .buttonStyle(.plain)
+
+            Divider()
+                .padding(.horizontal, 14)
+
+            Button {
+                activeSheet = .searchLrcLib
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Tìm & tải lời từ LRCLIB")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("lrclib.net")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .foregroundColor(.accentColor)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .background(Color(.secondarySystemGroupedBackground))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.accentColor.opacity(0.28), lineWidth: 1)
+        )
+        .cornerRadius(14)
     }
 
     private var metadataFieldsCard: some View {

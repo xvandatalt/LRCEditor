@@ -16,6 +16,7 @@ struct EditorRootView: View {
     private enum ActiveEditorSheet: Identifiable {
         case pickAudio
         case pickLyrics
+        case searchLrcLib
         case settings
         case editLine(Int)
 
@@ -23,6 +24,7 @@ struct EditorRootView: View {
             switch self {
             case .pickAudio: return "pickAudio"
             case .pickLyrics: return "pickLyrics"
+            case .searchLrcLib: return "searchLrcLib"
             case .settings: return "settings"
             case .editLine(let idx): return "editLine_\(idx)"
             }
@@ -82,6 +84,9 @@ struct EditorRootView: View {
                             viewModel: viewModel,
                             onImportLyrics: {
                                 activeSheet = .pickLyrics
+                            },
+                            onSearchLrcLib: {
+                                activeSheet = .searchLrcLib
                             }
                         )
                     case .synced:
@@ -139,6 +144,12 @@ struct EditorRootView: View {
                             Label("Nhập từ tệp .LRC / .TXT", systemImage: "doc.text")
                         }
 
+                        Button {
+                            activeSheet = .searchLrcLib
+                        } label: {
+                            Label("Tìm & tải lời từ LRCLIB", systemImage: "magnifyingglass")
+                        }
+
                         if isEmbeddedMode {
                             Button {
                                 exportDocument = LrcTextDocument(text: viewModel.exportString())
@@ -191,6 +202,12 @@ struct EditorRootView: View {
                 }
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button {
+                        activeSheet = .searchLrcLib
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+
                     Button {
                         activeSheet = .settings
                     } label: {
@@ -256,6 +273,9 @@ struct EditorRootView: View {
                     )
                     .ignoresSafeArea()
 
+                case .searchLrcLib:
+                    makeLrcLibSearchSheet()
+
                 case .settings:
                     EditorSettingsSheet(viewModel: viewModel)
 
@@ -296,6 +316,44 @@ struct EditorRootView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func makeLrcLibSearchSheet() -> some View {
+        let metaTitle = (viewModel.metadata.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trackTitle = (audioPlayer.trackInfo?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let initTitle = !metaTitle.isEmpty
+            ? metaTitle
+            : (!trackTitle.isEmpty ? trackTitle : (audioPlayer.trackInfo?.baseName ?? ""))
+
+        let metaArtist = (viewModel.metadata.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let initArtist = !metaArtist.isEmpty ? metaArtist : (audioPlayer.trackInfo?.artist ?? "")
+
+        let metaAlbum = (viewModel.metadata.album ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let initAlbum = !metaAlbum.isEmpty ? metaAlbum : (audioPlayer.trackInfo?.album ?? "")
+
+        let durationSecs: Double? = audioPlayer.durationMs > 0
+            ? Double(audioPlayer.durationMs) / 1000.0
+            : nil
+
+        return LrcLibSearchSheet(
+            initialTrackName: initTitle,
+            initialArtistName: initArtist,
+            initialAlbumName: initAlbum,
+            targetDurationSeconds: durationSecs,
+            onSelectLyrics: { lyrics, isSynced, sourceTrack in
+                activeSheet = nil
+                viewModel.loadRawLyricsText(
+                    lyrics,
+                    fileName: viewModel.currentFileName,
+                    autoSelectMode: true
+                )
+                let kind = isSynced ? "LRC đồng bộ" : "lời thô"
+                viewModel.showBanner("Đã tải \(kind) từ LRCLIB (\(sourceTrack.displayTrackName))")
+            },
+            onDismiss: {
+                activeSheet = nil
+            }
+        )
     }
 
     private var fileStatusBar: some View {

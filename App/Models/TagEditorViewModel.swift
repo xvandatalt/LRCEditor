@@ -3,9 +3,9 @@ import LrcCore
 import SwiftUI
 import UIKit
 
-/// Central state machine for the main Tag Editor screen, faithfully porting
-/// Musicolet's `Tag2Activity` (single + batch editing, common-field intersection,
-/// artwork replace/remove/revert, embedded LRC round-trip, dirty-check, safe write-back).
+/// Central state machine for the main Tag Editor screen, porting Musicolet's `Tag2Activity`
+/// with a unified copy-and-export workflow (works across On My iPhone, Recents, iCloud, Drive)
+/// and cached `UIImage` decoding so SwiftUI never re-decodes cover art in `body`.
 @MainActor
 final class TagEditorViewModel: ObservableObject {
     @Published private(set) var tracks: [LoadedAudioTrack] = []
@@ -13,7 +13,10 @@ final class TagEditorViewModel: ObservableObject {
     @Published private(set) var differingFields: Set<TagFieldKey> = []
 
     @Published var draftFields: AudioTagFields = AudioTagFields()
-    @Published var artworkState: ArtworkEditState = .unchanged
+    @Published var artworkState: ArtworkEditState = .unchanged {
+        didSet { refreshCachedArtworkImage() }
+    }
+    @Published private(set) var cachedDisplayArtworkImage: UIImage? = nil
     @Published private(set) var lyricsEditedInSession: Bool = false
 
     @Published private(set) var isBusy: Bool = false
@@ -24,14 +27,11 @@ final class TagEditorViewModel: ObservableObject {
     @Published var errorBanner: String? = nil
     @Published var pendingExportURLs: [URL] = []
 
-    private var activeSecurityScopedURLs: [URL] = []
-    private var temporaryExportCleanupURLs: [URL] = []
-
     var isEmpty: Bool { tracks.isEmpty }
     var isBatchMode: Bool { tracks.count > 1 }
     var primaryTrack: LoadedAudioTrack? { tracks.first }
 
-    /// Displays the effective album artwork preview in the header card.
+    /// Effective album artwork bytes in the header card.
     var displayArtworkData: Data? {
         switch artworkState {
         case .replaced(let data):
@@ -58,23 +58,22 @@ final class TagEditorViewModel: ObservableObject {
             if isBatchMode && hasOriginalArtwork {
                 let withArt = tracks.filter { $0.hasArtwork }.count
                 if withArt < tracks.count {
-                    return "\(withArt)/\(tracks.count) bài hát hiện có ảnh bìa"
+                    return "\(withArt)/\(tracks.count) bài hiện có ảnh bìa"
                 }
-                return "Giữ nguyên ảnh bìa hiện tại của \(tracks.count) bài hát"
             }
             return nil
         case .replaced:
             return isBatchMode
-                ? "Ảnh bìa mới sẽ áp dụng cho tất cả \(tracks.count) bài hát"
-                : "Ảnh bìa mới (800×800 JPEG) sẽ được lưu vào tệp"
+                ? "Ảnh mới sẽ áp dụng cho cả \(tracks.count) bài"
+                : "Ảnh mới (≤800px JPEG) — bấm Lưu để ghi"
         case .removed:
             return isBatchMode
-                ? "Ảnh bìa sẽ bị xóa khỏi tất cả \(tracks.count) bài hát"
+                ? "Ảnh bìa sẽ bị xóa khỏi cả \(tracks.count) bài"
                 : "Ảnh bìa sẽ bị xóa khi bấm Lưu"
         }
     }
 
-    /// Embedded lyrics badge summary shown on the "Chỉnh sửa Lời bài hát nhúng (LRC)" CTA.
+    /// Embedded lyrics badge summary shown on the Lyrics card.
     var embeddedLyricsSummary: EmbeddedLyricsSummary {
         if isBatchMode && !lyricsEditedInSession && differingFields.contains(.lyrics) {
             return .multipleDifferent
@@ -108,22 +107,16 @@ final class TagEditorViewModel: ObservableObject {
         return false
     }
 
-    deinit {
-        for url in activeSecurityScopedURLs {
-            url.stopAccessingSecurityScopedResource()
-        }
-    }
-
     /// Placeholder text for metadata fields (`"Không đổi"` in batch mode when values differ).
     func placeholder(for key: TagFieldKey, defaultPlaceholder: String) -> String {
         if isBatchMode && differingFields.contains(key) {
-            return "Không đổi (nhiều giá trị)"
+            return "Không đổi"
         }
         return defaultPlaceholder
     }
 
-    /// Loads one or more selected audio files and computes common baseline tags.
-    func loadTracks(urls: [URL], isCopiedImport: Bool = false) async {
+    /// Loads one or more selected audio files into local sandbox working copies and computes common baseline tags.
+    func loadTracks(urls: [URL], alreadyCopied: Bool = true) async {
         guard !urls.isEmpty else { return }
 
         isBusy = true
@@ -131,28 +124,23 @@ final class TagEditorViewModel: ObservableObject {
         progressFraction = 0
         progressMessage = "Đang đọc metadata (0/\(urls.count))..."
 
-        releaseSecurityScopes()
-
-        if !isCopiedImport {
-            var acquiredURLs: [URL] = []
-            for url in urls {
-                if url.startAccessingSecurityScopedResource() {
-                    acquiredURLs.append(url)
-                }
-            }
-            activeSecurityScopedURLs = acquiredURLs
-        }
-
         var loaded: [LoadedAudioTrack] = []
         var failedCount = 0
         var lastError: String?
 
-        for (index, url) in urls.enumerated() {
+        for (index, rawURL) in urls.enumerated() {
             progressMessage = "Đang đọc metadata (\(index + 1)/\(urls.count))..."
             progressFraction = Double(index + 1) / Double(urls.count)
 
+            let workingURL: URL
+            if alreadyCopied {
+                workingURL = rawURL
+            } else {
+                workingURL = Self.copyExternalURLToWorkingDir(rawURL) ?? rawURL
+            }
+
             let result: Result<LoadedAudioTrack, Error> = await Task.detached(priority: .userInitiated) {
-                Result { try TagEngineBridge.readTrack(url: url, isCopiedImport: isCopiedImport) }
+                Result { try TagEngineBridge.readTrack(url: workingURL, isCopiedImport: true) }
             }.value
 
             switch result {
@@ -169,7 +157,6 @@ final class TagEditorViewModel: ObservableObject {
         progressFraction = nil
 
         if loaded.isEmpty {
-            releaseSecurityScopes()
             errorBanner = lastError ?? "Không thể đọc metadata từ tệp đã chọn."
             return
         }
@@ -178,12 +165,9 @@ final class TagEditorViewModel: ObservableObject {
         recomputeBaselineAndResetDraft()
 
         if failedCount > 0 {
-            showBanner("Đã nạp \(loaded.count) bài (\(failedCount) tệp không đọc được)")
-        } else if loaded.count == 1 {
-            let suffix = isCopiedImport ? " • Chế độ bản sao" : ""
-            showBanner("Đã mở \(loaded[0].fileName) (\(loaded[0].formatName))\(suffix)")
-        } else {
-            showBanner("Đã nạp \(loaded.count) bài hát (Chế độ chỉnh sửa hàng loạt)")
+            showBanner("Đã mở \(loaded.count) bài (\(failedCount) tệp không đọc được)")
+        } else if loaded.count > 1 {
+            showBanner("Đã mở \(loaded.count) bài hát")
         }
     }
 
@@ -195,7 +179,7 @@ final class TagEditorViewModel: ObservableObject {
         }
         artworkState = .replaced(processed)
         let kb = processed.count / 1024
-        showBanner("Đã chuẩn hóa ảnh bìa (≤800px JPEG, \(kb) KB)")
+        showBanner("Đã chọn ảnh bìa (\(kb) KB JPEG)")
     }
 
     func setPickedArtwork(image: UIImage) {
@@ -205,7 +189,7 @@ final class TagEditorViewModel: ObservableObject {
         }
         artworkState = .replaced(processed)
         let kb = processed.count / 1024
-        showBanner("Đã chuẩn hóa ảnh bìa (≤800px JPEG, \(kb) KB)")
+        showBanner("Đã chọn ảnh bìa (\(kb) KB JPEG)")
     }
 
     func removeArtwork() {
@@ -216,12 +200,11 @@ final class TagEditorViewModel: ObservableObject {
         artworkState = .unchanged
     }
 
-    /// Receives updated LRC/plain lyrics from `EditorRootView` without writing to disk yet
-    /// (matches Musicolet's `Tag2Activity` draft flow).
+    /// Receives updated LRC/plain lyrics from `EditorRootView` without writing to disk yet.
     func applyLyricsFromEditor(_ newLyrics: String) {
         draftFields.lyrics = newLyrics
         lyricsEditedInSession = true
-        showBanner("Đã cập nhật lời bài hát vào nháp — bấm Lưu để ghi vào tệp")
+        showBanner("Đã cập nhật lời — bấm Lưu để xuất tệp")
     }
 
     /// Applies online-fetched metadata and/or cover art into the current draft without writing to disk yet.
@@ -277,44 +260,45 @@ final class TagEditorViewModel: ObservableObject {
         switch mode {
         case .artworkOnly:
             if appliedArtwork {
-                showBanner("Đã tải ảnh bìa từ \(meta.source.title) (≤800px JPEG) — bấm Lưu để ghi vào tệp")
+                showBanner("Đã tải ảnh bìa từ \(meta.source.title) — bấm Lưu để ghi")
             } else {
                 errorBanner = "Không thể xử lý ảnh bìa tải về."
             }
         case .fillEmptyFieldsOnly:
             if appliedArtwork || updatedFieldsCount > 0 {
                 let artNote = appliedArtwork ? " + ảnh bìa" : ""
-                showBanner("Đã điền \(updatedFieldsCount) trường trống\(artNote) từ \(meta.source.title) — bấm Lưu để ghi")
+                showBanner("Đã điền \(updatedFieldsCount) trường trống\(artNote)")
             } else {
                 showBanner("Tất cả các trường và ảnh bìa đều đã có dữ liệu")
             }
         case .allFieldsAndArtwork:
             let artNote = appliedArtwork ? " + ảnh bìa" : ""
-            showBanner("Đã áp dụng \(updatedFieldsCount) trường\(artNote) từ \(meta.source.title) — bấm Lưu để ghi")
+            showBanner("Đã áp dụng \(updatedFieldsCount) trường\(artNote) từ \(meta.source.title)")
         }
     }
 
-    /// Reverts all unsaved edits back to disk baseline.
+    /// Reverts all unsaved edits back to baseline.
     func revertAllChanges() {
         draftFields = baselineFields
         artworkState = .unchanged
         lyricsEditedInSession = false
-        showBanner("Đã hoàn tác toàn bộ thay đổi")
+        showBanner("Đã hoàn tác thay đổi")
     }
 
-    /// Clears currently opened tracks and returns to the welcome state.
+    /// Clears currently opened tracks and returns to the welcome screen.
     func clearAllTracks() {
         tracks = []
         baselineFields = AudioTagFields()
         draftFields = AudioTagFields()
         differingFields = []
         artworkState = .unchanged
+        cachedDisplayArtworkImage = nil
         lyricsEditedInSession = false
         errorBanner = nil
-        releaseSecurityScopes()
     }
 
-    /// Saves all dirty tag & artwork edits across all loaded tracks safely.
+    /// Writes all tag/artwork edits into the local working copies and opens the iOS Save picker
+    /// so the user can overwrite the original file or save to any folder.
     func saveAllChanges(audioPlayer: AudioPlayerController) async {
         guard !tracks.isEmpty, hasUnsavedChanges else { return }
 
@@ -322,9 +306,7 @@ final class TagEditorViewModel: ObservableObject {
         errorBanner = nil
         progressFraction = 0
 
-        let wasPlayingTrackURL = audioPlayer.trackInfo?.url
-        if let activeURL = wasPlayingTrackURL, tracks.contains(where: { $0.url == activeURL }) {
-            // Release file handle on iOS before atomic rewrite (mirrors Musicolet release-before-write)
+        if let activeURL = audioPlayer.trackInfo?.url, tracks.contains(where: { $0.url == activeURL }) {
             audioPlayer.stopAndRelease()
         }
 
@@ -338,10 +320,9 @@ final class TagEditorViewModel: ObservableObject {
         var successCount = 0
         var lastErrorMsg: String?
         var urlsToExport: [URL] = []
-        var tempCleanupURLs: [URL] = []
 
         for (index, track) in currentTracks.enumerated() {
-            progressMessage = "Đang áp dụng thay đổi (\(index + 1)/\(currentTracks.count))..."
+            progressMessage = "Đang ghi tag (\(index + 1)/\(currentTracks.count))..."
             progressFraction = Double(index + 1) / Double(currentTracks.count)
 
             let patch = buildPatch(
@@ -354,6 +335,7 @@ final class TagEditorViewModel: ObservableObject {
 
             guard patch.hasAnyFieldChange || artState != .unchanged else {
                 successCount += 1
+                urlsToExport.append(track.url)
                 continue
             }
 
@@ -363,7 +345,7 @@ final class TagEditorViewModel: ObservableObject {
                         url: track.url,
                         patch: patch,
                         artworkState: artState,
-                        isCopiedImport: track.isCopiedImport
+                        isCopiedImport: true
                     )
                 }
             }.value
@@ -371,23 +353,16 @@ final class TagEditorViewModel: ObservableObject {
             switch writeResult {
             case .success:
                 successCount += 1
-                if track.isCopiedImport {
-                    urlsToExport.append(track.url)
-                }
+                urlsToExport.append(track.url)
             case .failure(let error):
-                if case TagWriteError.readOnlyDestination(let tempURL, _) = error {
-                    urlsToExport.append(tempURL)
-                    tempCleanupURLs.append(tempURL)
-                }
                 lastErrorMsg = error.localizedDescription
             }
         }
 
-        // Reload tracks from disk so UI reflects exact persisted state
         var refreshed: [LoadedAudioTrack] = []
         for track in currentTracks {
             let reread: Result<LoadedAudioTrack, Error> = await Task.detached(priority: .userInitiated) {
-                Result { try TagEngineBridge.readTrack(url: track.url, isCopiedImport: track.isCopiedImport) }
+                Result { try TagEngineBridge.readTrack(url: track.url, isCopiedImport: true) }
             }.value
             switch reread {
             case .success(let updated):
@@ -407,42 +382,36 @@ final class TagEditorViewModel: ObservableObject {
         progressFraction = nil
 
         if !urlsToExport.isEmpty {
-            temporaryExportCleanupURLs = tempCleanupURLs
             pendingExportURLs = urlsToExport
             if let lastErrorMsg {
                 errorBanner = lastErrorMsg
-            } else {
-                showBanner("Đã cập nhật tag — hãy chọn thư mục để lưu tệp nhạc đã sửa")
             }
-        } else if successCount == currentTracks.count {
-            showBanner(
-                currentTracks.count == 1
-                    ? "Đã lưu tag thành công vào \(currentTracks[0].fileName)"
-                    : "Đã cập nhật thành công \(successCount)/\(currentTracks.count) bài hát"
-            )
         } else {
-            errorBanner = "Đã cập nhật \(successCount)/\(currentTracks.count) bài. Lỗi: \(lastErrorMsg ?? "Không xác định")"
+            errorBanner = "Ghi tag thất bại: \(lastErrorMsg ?? "Không xác định")"
         }
     }
 
     func cleanupPendingExport() {
-        for tempURL in temporaryExportCleanupURLs {
-            try? FileManager.default.removeItem(at: tempURL)
-        }
-        temporaryExportCleanupURLs.removeAll()
         pendingExportURLs.removeAll()
     }
 
     // MARK: - Helpers
 
-    /// Ports Musicolet `Tag2Activity.J0` & `F0`:
-    /// Computes shared baseline values across selected tracks; differing fields become blank.
+    private func refreshCachedArtworkImage() {
+        if let data = displayArtworkData {
+            cachedDisplayArtworkImage = UIImage(data: data)
+        } else {
+            cachedDisplayArtworkImage = nil
+        }
+    }
+
     private func recomputeBaselineAndResetDraft() {
         guard let first = tracks.first else {
             baselineFields = AudioTagFields()
             draftFields = AudioTagFields()
             differingFields = []
             artworkState = .unchanged
+            cachedDisplayArtworkImage = nil
             lyricsEditedInSession = false
             return
         }
@@ -468,11 +437,9 @@ final class TagEditorViewModel: ObservableObject {
         differingFields = diffs
         artworkState = .unchanged
         lyricsEditedInSession = false
+        refreshCachedArtworkImage()
     }
 
-    /// Ports Musicolet `Tag2Activity.Q0`:
-    /// - Single mode: any modified field is written (empty string deletes the tag).
-    /// - Batch mode: empty text fields are NEVER written so distinct per-track tags are preserved.
     private func buildPatch(
         for track: LoadedAudioTrack,
         draft: AudioTagFields,
@@ -501,7 +468,6 @@ final class TagEditorViewModel: ObservableObject {
             let baseVal = baseline[key].trimmingCharacters(in: .whitespacesAndNewlines)
 
             if isBatchMode {
-                // Only apply non-empty fields that were changed from baseline
                 if !draftVal.isEmpty && draftVal != baseVal {
                     patch.set(key, value: key == .comment ? draft[key].trimmingCharacters(in: .newlines) : draftVal)
                 }
@@ -516,17 +482,29 @@ final class TagEditorViewModel: ObservableObject {
         return patch
     }
 
-    private func releaseSecurityScopes() {
-        for url in activeSecurityScopedURLs {
-            url.stopAccessingSecurityScopedResource()
+    private static func copyExternalURLToWorkingDir(_ sourceURL: URL) -> URL? {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { sourceURL.stopAccessingSecurityScopedResource() }
         }
-        activeSecurityScopedURLs.removeAll()
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("TagEditorWorking", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(sourceURL.lastPathComponent)
+            try fm.copyItem(at: sourceURL, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
     }
 
     func showBanner(_ message: String) {
         statusBanner = message
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
             if self?.statusBanner == message {
                 self?.statusBanner = nil
             }

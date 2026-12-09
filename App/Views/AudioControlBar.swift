@@ -1,26 +1,21 @@
 import LrcCore
 import SwiftUI
 
-/// Bottom audio transport dock mirroring Musicolet's `slider`, `iv_play`, `iv_rewind`,
-/// `iv_forward`, and `tv_currentPos` + playback speed menu.
+/// Compact bottom audio transport dock.
+/// Only observes low-frequency player state (play/pause/load/rate);
+/// the 250ms playback clock is isolated inside `PlaybackScrubberRow`.
 struct AudioControlBar: View {
     @ObservedObject var audioPlayer: AudioPlayerController
     let skipSeconds: Int
     let onPickAudio: () -> Void
 
-    @State private var scrubValueMs: Double = 0
-
     private let availableRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
-    private var displayedTimeMs: Int64 {
-        audioPlayer.isScrubbing ? Int64(scrubValueMs) : audioPlayer.currentTimeMs
-    }
-
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             if !audioPlayer.isLoaded {
                 HStack {
-                    Text("Chưa chọn tệp âm thanh")
+                    Text("Chưa có tệp âm thanh")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -28,40 +23,26 @@ struct AudioControlBar: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, 6)
             } else {
-                // Seek slider
-                Slider(
-                    value: Binding(
-                        get: {
-                            audioPlayer.isScrubbing
-                                ? scrubValueMs
-                                : Double(audioPlayer.currentTimeMs)
-                        },
-                        set: { newVal in
-                            scrubValueMs = newVal
-                        }
-                    ),
-                    in: 0...max(1, Double(audioPlayer.durationMs)),
-                    onEditingChanged: { editing in
-                        audioPlayer.isScrubbing = editing
-                        if editing {
-                            scrubValueMs = Double(audioPlayer.currentTimeMs)
-                        } else {
-                            audioPlayer.seek(toMs: Int64(scrubValueMs))
-                        }
+                // Isolated high-frequency leaf view (only Slider + time label re-render at 4Hz)
+                PlaybackScrubberRow(
+                    clock: audioPlayer.playbackClock,
+                    durationMs: audioPlayer.durationMs,
+                    isHourLong: audioPlayer.isHourLong,
+                    onSeek: { ms in
+                        audioPlayer.seek(toMs: ms)
                     }
                 )
-                .tint(.accentColor)
 
-                HStack(spacing: 14) {
+                HStack(spacing: 10) {
                     // Play / Pause
                     Button {
                         audioPlayer.togglePlayPause()
                     } label: {
                         Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .frame(width: 40, height: 36)
+                            .font(.body.weight(.semibold))
+                            .frame(width: 42, height: 32)
                     }
                     .buttonStyle(.borderedProminent)
 
@@ -69,9 +50,13 @@ struct AudioControlBar: View {
                     Button {
                         audioPlayer.rewind(seconds: skipSeconds)
                     } label: {
-                        Image(systemName: "gobackward")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 36, height: 36)
+                        HStack(spacing: 3) {
+                            Image(systemName: "gobackward")
+                            Text("\(skipSeconds)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                        }
+                        .frame(height: 32)
+                        .padding(.horizontal, 6)
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Lùi \(skipSeconds) giây")
@@ -80,12 +65,18 @@ struct AudioControlBar: View {
                     Button {
                         audioPlayer.forward(seconds: skipSeconds)
                     } label: {
-                        Image(systemName: "goforward")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 36, height: 36)
+                        HStack(spacing: 3) {
+                            Text("\(skipSeconds)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                            Image(systemName: "goforward")
+                        }
+                        .frame(height: 32)
+                        .padding(.horizontal, 6)
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Tua tới \(skipSeconds) giây")
+
+                    Spacer()
 
                     // Playback speed picker
                     Menu {
@@ -103,27 +94,16 @@ struct AudioControlBar: View {
                     } label: {
                         Text(formatRate(audioPlayer.playbackRate))
                             .font(.caption.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(Color(.tertiarySystemBackground))
                             .clipShape(Capsule())
-                    }
-
-                    Spacer()
-
-                    // Current position / total duration
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text(LrcTimeCodec.formatTime(ms: displayedTimeMs, isHourLong: audioPlayer.isHourLong))
-                            .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                        Text(LrcTimeCodec.formatTime(ms: audioPlayer.durationMs, isHourLong: audioPlayer.isHourLong))
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundColor(.secondary)
                     }
                 }
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(Color(.secondarySystemBackground))
     }
 
@@ -132,5 +112,54 @@ struct AudioControlBar: View {
             return String(format: "%.0fx", rate)
         }
         return String(format: "%.2gx", rate)
+    }
+}
+
+/// Dedicated leaf view observing ONLY `PlaybackClock` so 250ms ticks never re-render parent screens.
+private struct PlaybackScrubberRow: View {
+    @ObservedObject var clock: PlaybackClock
+    let durationMs: Int64
+    let isHourLong: Bool
+    let onSeek: (Int64) -> Void
+
+    @State private var scrubValueMs: Double = 0
+
+    private var displayedTimeMs: Int64 {
+        clock.isScrubbing ? Int64(scrubValueMs) : clock.currentTimeMs
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(LrcTimeCodec.formatTime(ms: displayedTimeMs, isHourLong: isHourLong))
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundColor(.primary)
+                .frame(minWidth: 58, alignment: .leading)
+
+            Slider(
+                value: Binding(
+                    get: {
+                        clock.isScrubbing ? scrubValueMs : Double(clock.currentTimeMs)
+                    },
+                    set: { newVal in
+                        scrubValueMs = newVal
+                    }
+                ),
+                in: 0...max(1, Double(durationMs)),
+                onEditingChanged: { editing in
+                    clock.isScrubbing = editing
+                    if editing {
+                        scrubValueMs = Double(clock.currentTimeMs)
+                    } else {
+                        onSeek(Int64(scrubValueMs))
+                    }
+                }
+            )
+            .tint(.accentColor)
+
+            Text(LrcTimeCodec.formatTime(ms: durationMs, isHourLong: isHourLong))
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundColor(.secondary)
+                .frame(minWidth: 54, alignment: .trailing)
+        }
     }
 }

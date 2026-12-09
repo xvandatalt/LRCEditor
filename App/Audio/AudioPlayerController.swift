@@ -13,20 +13,34 @@ struct LoadedTrackInfo: Equatable {
     var album: String?
 }
 
-/// Manages offline audio playback, 250ms editor polling, A-B Repeat looping,
+/// Isolated high-frequency playback clock (updates ~4x/sec while playing).
+/// Keeping `currentTimeMs` out of `AudioPlayerController` prevents full-tree
+/// SwiftUI re-renders of TagEditorRootView, EditorRootView, and open sheets while playing.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var currentTimeMs: Int64 = 0
+    @Published var isScrubbing: Bool = false
+}
+
+/// Manages offline audio playback, 250ms clock ticks, A-B Repeat looping,
 /// playback speed, AVAudioSession interruptions, and screen keep-awake.
-/// Mirrors Musicolet's `t` player wrapper + `LyricsEditActivity` playback lifecycle.
+/// Only publishes LOW-FREQUENCY state changes (play/pause/load/rate/loop/error).
 @MainActor
 final class AudioPlayerController: ObservableObject {
     @Published private(set) var trackInfo: LoadedTrackInfo?
     @Published private(set) var isLoaded: Bool = false
     @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentTimeMs: Int64 = 0
     @Published private(set) var durationMs: Int64 = 0
     @Published private(set) var playbackRate: Float = 1.0
-    @Published var isScrubbing: Bool = false
     @Published var abLoopRange: (startMs: Int64, endMs: Int64)? = nil
     @Published var errorMessage: String? = nil
+
+    /// Dedicated high-frequency clock observed ONLY by leaf scrubber/active-line views.
+    let playbackClock = PlaybackClock()
+
+    var currentTimeMs: Int64 {
+        playbackClock.currentTimeMs
+    }
 
     var isHourLong: Bool {
         durationMs >= LrcTimeCodec.hourThresholdMs
@@ -95,7 +109,8 @@ final class AudioPlayerController: ObservableObject {
             self.player = avPlayer
             self.trackInfo = info
             self.durationMs = computedDurationMs
-            self.currentTimeMs = 0
+            self.playbackClock.currentTimeMs = 0
+            self.playbackClock.isScrubbing = false
             self.isLoaded = true
             self.isPlaying = false
 
@@ -143,15 +158,15 @@ final class AudioPlayerController: ObservableObject {
         }
         let cmTime = CMTime(value: clamped, timescale: 1000)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTimeMs = clamped
+        playbackClock.currentTimeMs = clamped
     }
 
     func rewind(seconds: Int) {
-        seek(toMs: currentTimeMs - Int64(seconds) * 1000)
+        seek(toMs: playbackClock.currentTimeMs - Int64(seconds) * 1000)
     }
 
     func forward(seconds: Int) {
-        seek(toMs: currentTimeMs + Int64(seconds) * 1000)
+        seek(toMs: playbackClock.currentTimeMs + Int64(seconds) * 1000)
     }
 
     func setRate(_ rate: Float) {
@@ -173,9 +188,9 @@ final class AudioPlayerController: ObservableObject {
 
     /// Reads the live player position directly in milliseconds for exact stamping.
     func exactCurrentTimeMs() -> Int64 {
-        guard let player, isLoaded else { return currentTimeMs }
+        guard let player, isLoaded else { return playbackClock.currentTimeMs }
         let secs = CMTimeGetSeconds(player.currentTime())
-        guard secs.isFinite && secs >= 0 else { return currentTimeMs }
+        guard secs.isFinite && secs >= 0 else { return playbackClock.currentTimeMs }
         return Int64((secs * 1000.0).rounded())
     }
 
@@ -191,7 +206,8 @@ final class AudioPlayerController: ObservableObject {
         endObserver = nil
         player = nil
         isLoaded = false
-        currentTimeMs = 0
+        playbackClock.currentTimeMs = 0
+        playbackClock.isScrubbing = false
         durationMs = 0
         abLoopRange = nil
         trackInfo = nil
@@ -205,17 +221,17 @@ final class AudioPlayerController: ObservableObject {
     }
 
     private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
-        // 250ms periodic poll matching Musicolet's `Lp7/c` case 5
+        // 250ms periodic poll dispatched directly on main queue (no Task hop per tick)
         let interval = CMTime(value: 250, timescale: 1000)
         timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let secs = CMTimeGetSeconds(time)
                 guard secs.isFinite && secs >= 0 else { return }
                 let ms = Int64((secs * 1000.0).rounded())
 
-                if !self.isScrubbing {
-                    self.currentTimeMs = ms
+                if !self.playbackClock.isScrubbing && self.playbackClock.currentTimeMs != ms {
+                    self.playbackClock.currentTimeMs = ms
                 }
 
                 if let loop = self.abLoopRange, self.isPlaying, ms >= loop.endMs {
@@ -229,7 +245,7 @@ final class AudioPlayerController: ObservableObject {
             object: item,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if let loop = self.abLoopRange {
                     self.seek(toMs: loop.startMs)
@@ -254,7 +270,7 @@ final class AudioPlayerController: ObservableObject {
                 return
             }
             if type == .began {
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.pause()
                 }
             }

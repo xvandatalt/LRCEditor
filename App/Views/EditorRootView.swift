@@ -2,6 +2,9 @@ import LrcCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Minimalist LRC Editor screen (both Embedded Mode from Tag Editor and Standalone `.lrc` Mode).
+/// Observes only low-frequency `audioPlayer` state (never 250ms clock ticks) so sheets,
+/// menus, and typing stay 60fps smooth during playback.
 struct EditorRootView: View {
     @ObservedObject var viewModel: LrcEditorViewModel
     @ObservedObject var audioPlayer: AudioPlayerController
@@ -38,7 +41,7 @@ struct EditorRootView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                // Mode toggle (Simple | Synced | Preview)
+                // Mode toggle (Thô | Đồng bộ | Xem trước)
                 Picker(
                     "Chế độ",
                     selection: Binding(
@@ -56,11 +59,11 @@ struct EditorRootView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 8)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
                 .padding(.bottom, 6)
 
-                // Track / File status bar
+                // Compact status + quick actions strip (Track name | Undo/Redo + LRCLIB)
                 fileStatusBar
 
                 if let banner = viewModel.statusBanner ?? audioPlayer.errorMessage {
@@ -71,7 +74,6 @@ struct EditorRootView: View {
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity)
                         .background(audioPlayer.errorMessage != nil ? Color.red.opacity(0.88) : Color.accentColor)
-                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 Divider()
@@ -106,7 +108,7 @@ struct EditorRootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Audio control bar visible in Synced & Preview modes (like Musicolet's group_syncedLrc)
+                // Compact audio control bar visible in Synced & Preview modes
                 if viewModel.mode != .simple {
                     Divider()
                     AudioControlBar(
@@ -118,101 +120,20 @@ struct EditorRootView: View {
                     )
                 }
             }
-            .navigationTitle(isEmbeddedMode ? "Sửa lời nhúng (LRC)" : "Trình sửa .LRC")
+            .navigationTitle(isEmbeddedMode ? "Sửa lời" : "LRC Editor")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItemGroup(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     if let onDismiss {
                         Button(isEmbeddedMode ? "Hủy" : "Đóng") {
                             audioPlayer.pause()
                             onDismiss()
                         }
                     }
-
-                    Menu {
-                        if !isEmbeddedMode {
-                            Button {
-                                activeSheet = .pickAudio
-                            } label: {
-                                Label("Mở tệp nhạc (MP3/M4A/FLAC/WAV)", systemImage: "music.note")
-                            }
-                        }
-
-                        Button {
-                            activeSheet = .pickLyrics
-                        } label: {
-                            Label("Nhập từ tệp .LRC / .TXT", systemImage: "doc.text")
-                        }
-
-                        Button {
-                            activeSheet = .searchLrcLib
-                        } label: {
-                            Label("Tìm & tải lời từ LRCLIB", systemImage: "magnifyingglass")
-                        }
-
-                        if isEmbeddedMode {
-                            Button {
-                                exportDocument = LrcTextDocument(text: viewModel.exportString())
-                                isShowingExporter = true
-                            } label: {
-                                Label("Xuất thêm tệp .LRC rời", systemImage: "square.and.arrow.up")
-                            }
-                        }
-
-                        Divider()
-
-                        if viewModel.mode == .synced {
-                            Button {
-                                viewModel.sortLinesByTimestamp()
-                            } label: {
-                                Label("Sắp xếp theo thời gian", systemImage: "arrow.up.arrow.down")
-                            }
-
-                            Button(role: .destructive) {
-                                viewModel.clearAllTimestamps()
-                            } label: {
-                                Label("Xóa toàn bộ timestamp", systemImage: "xmark.circle")
-                            }
-                        }
-
-                        Button {
-                            activeSheet = .settings
-                        } label: {
-                            Label("Cài đặt & Metadata", systemImage: "slider.horizontal.3")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-
-                    if viewModel.mode == .synced {
-                        Button {
-                            viewModel.undo()
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                        }
-                        .disabled(!viewModel.canUndo)
-
-                        Button {
-                            viewModel.redo()
-                        } label: {
-                            Image(systemName: "arrow.uturn.forward")
-                        }
-                        .disabled(!viewModel.canRedo)
-                    }
                 }
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        activeSheet = .searchLrcLib
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                    }
-
-                    Button {
-                        activeSheet = .settings
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
+                    moreActionsMenu
 
                     if let onApplyEmbeddedLyrics {
                         Button {
@@ -227,78 +148,14 @@ struct EditorRootView: View {
                             exportDocument = LrcTextDocument(text: viewModel.exportString())
                             isShowingExporter = true
                         } label: {
-                            Label("Lưu", systemImage: "square.and.arrow.down")
+                            Text("Lưu")
+                                .font(.body.weight(.semibold))
                         }
-                        .font(.body.weight(.semibold))
                     }
                 }
             }
             .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .pickAudio:
-                    DocumentOpenPicker(
-                        contentTypes: UTType.supportedAudioPickerTypes,
-                        allowsMultipleSelection: false,
-                        asCopy: true,
-                        onPicked: { urls in
-                            activeSheet = nil
-                            guard let url = urls.first else { return }
-                            Task {
-                                await audioPlayer.loadAudio(from: url)
-                                if let track = audioPlayer.trackInfo {
-                                    viewModel.prefillMetadataIfEmpty(from: track)
-                                    viewModel.showBanner("Đã tải: \(track.fileName)")
-                                }
-                            }
-                        },
-                        onCancel: {
-                            activeSheet = nil
-                        }
-                    )
-                    .ignoresSafeArea()
-
-                case .pickLyrics:
-                    DocumentOpenPicker(
-                        contentTypes: UTType.supportedLyricsPickerTypes,
-                        allowsMultipleSelection: false,
-                        asCopy: true,
-                        onPicked: { urls in
-                            activeSheet = nil
-                            guard let url = urls.first else { return }
-                            viewModel.importLyricsFile(from: url)
-                        },
-                        onCancel: {
-                            activeSheet = nil
-                        }
-                    )
-                    .ignoresSafeArea()
-
-                case .searchLrcLib:
-                    makeLrcLibSearchSheet()
-
-                case .settings:
-                    EditorSettingsSheet(viewModel: viewModel)
-
-                case .editLine(let idx):
-                    if viewModel.lines.indices.contains(idx) {
-                        LineEditSheet(
-                            line: viewModel.lines[idx],
-                            isHourLong: audioPlayer.isHourLong,
-                            maxDurationMs: audioPlayer.durationMs > 0 ? audioPlayer.durationMs : nil,
-                            onSave: { timeText, bodyText in
-                                let err = viewModel.updateLine(at: idx, timeText: timeText, bodyText: bodyText)
-                                if err == nil {
-                                    activeSheet = nil
-                                }
-                                return err
-                            },
-                            onRemove: {
-                                viewModel.removeLine(at: idx)
-                                activeSheet = nil
-                            }
-                        )
-                    }
-                }
+                editorSheetContent(for: sheet)
             }
             .fileExporter(
                 isPresented: $isShowingExporter,
@@ -316,6 +173,132 @@ struct EditorRootView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var moreActionsMenu: some View {
+        Menu {
+            if !isEmbeddedMode {
+                Button {
+                    activeSheet = .pickAudio
+                } label: {
+                    Label("Mở tệp nhạc", systemImage: "music.note")
+                }
+            }
+
+            Button {
+                activeSheet = .searchLrcLib
+            } label: {
+                Label("Tìm lời trên LRCLIB", systemImage: "magnifyingglass")
+            }
+
+            Button {
+                activeSheet = .pickLyrics
+            } label: {
+                Label("Nhập từ tệp .LRC / .TXT", systemImage: "doc.text")
+            }
+
+            if isEmbeddedMode {
+                Button {
+                    exportDocument = LrcTextDocument(text: viewModel.exportString())
+                    isShowingExporter = true
+                } label: {
+                    Label("Xuất tệp .LRC rời", systemImage: "square.and.arrow.up")
+                }
+            }
+
+            Divider()
+
+            if viewModel.mode == .synced {
+                Button {
+                    viewModel.sortLinesByTimestamp()
+                } label: {
+                    Label("Sắp xếp theo thời gian", systemImage: "arrow.up.arrow.down")
+                }
+
+                Button(role: .destructive) {
+                    viewModel.clearAllTimestamps()
+                } label: {
+                    Label("Xóa toàn bộ mốc thời gian", systemImage: "xmark.circle")
+                }
+            }
+
+            Button {
+                activeSheet = .settings
+            } label: {
+                Label("Cài đặt & Metadata LRC", systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+    }
+
+    @ViewBuilder
+    private func editorSheetContent(for sheet: ActiveEditorSheet) -> some View {
+        switch sheet {
+        case .pickAudio:
+            DocumentOpenPicker(
+                contentTypes: UTType.supportedAudioPickerTypes,
+                allowsMultipleSelection: false,
+                asCopy: true,
+                onPicked: { urls in
+                    activeSheet = nil
+                    guard let url = urls.first else { return }
+                    Task {
+                        await audioPlayer.loadAudio(from: url)
+                        if let track = audioPlayer.trackInfo {
+                            viewModel.prefillMetadataIfEmpty(from: track)
+                            viewModel.showBanner("Đã tải: \(track.fileName)")
+                        }
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .pickLyrics:
+            DocumentOpenPicker(
+                contentTypes: UTType.supportedLyricsPickerTypes,
+                allowsMultipleSelection: false,
+                asCopy: true,
+                onPicked: { urls in
+                    activeSheet = nil
+                    guard let url = urls.first else { return }
+                    viewModel.importLyricsFile(from: url)
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .searchLrcLib:
+            makeLrcLibSearchSheet()
+
+        case .settings:
+            EditorSettingsSheet(viewModel: viewModel)
+
+        case .editLine(let idx):
+            if viewModel.lines.indices.contains(idx) {
+                LineEditSheet(
+                    line: viewModel.lines[idx],
+                    isHourLong: audioPlayer.isHourLong,
+                    maxDurationMs: audioPlayer.durationMs > 0 ? audioPlayer.durationMs : nil,
+                    onSave: { timeText, bodyText in
+                        let err = viewModel.updateLine(at: idx, timeText: timeText, bodyText: bodyText)
+                        if err == nil {
+                            activeSheet = nil
+                        }
+                        return err
+                    },
+                    onRemove: {
+                        viewModel.removeLine(at: idx)
+                        activeSheet = nil
+                    }
+                )
+            }
+        }
     }
 
     private func makeLrcLibSearchSheet() -> some View {
@@ -348,7 +331,7 @@ struct EditorRootView: View {
                     autoSelectMode: true
                 )
                 let kind = isSynced ? "LRC đồng bộ" : "lời thô"
-                viewModel.showBanner("Đã tải \(kind) từ LRCLIB (\(sourceTrack.displayTrackName))")
+                viewModel.showBanner("Đã tải \(kind) (\(sourceTrack.displayTrackName))")
             },
             onDismiss: {
                 activeSheet = nil
@@ -357,57 +340,73 @@ struct EditorRootView: View {
     }
 
     private var fileStatusBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if isEmbeddedMode {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "music.note")
+                        .font(.caption2)
                         .foregroundColor(.accentColor)
-                    Text(embeddedTrackName ?? audioPlayer.trackInfo?.fileName ?? "Bài hát đang sửa")
+                    Text(embeddedTrackName ?? audioPlayer.trackInfo?.fileName ?? "Bài hát")
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(Capsule())
+                .font(.caption)
+                .foregroundColor(.secondary)
             } else {
                 Button {
                     activeSheet = .pickAudio
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: audioPlayer.isLoaded ? "music.note" : "plus.circle")
-                        Text(audioPlayer.trackInfo?.fileName ?? "Chọn tệp nhạc")
+                            .font(.caption2)
+                        Text(audioPlayer.trackInfo?.fileName ?? "Chọn nhạc")
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
                     .background(Color(.secondarySystemBackground))
                     .clipShape(Capsule())
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            if isEmbeddedMode {
-                Text("\(viewModel.lines.count) dòng")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            } else if let lrcName = viewModel.currentFileName {
-                Label(lrcName, systemImage: "doc.text")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else {
-                Text("\(viewModel.lines.count) dòng")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            if viewModel.mode == .synced {
+                Button {
+                    viewModel.undo()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 28, height: 26)
+                }
+                .disabled(!viewModel.canUndo)
+
+                Button {
+                    viewModel.redo()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 28, height: 26)
+                }
+                .disabled(!viewModel.canRedo)
             }
+
+            Button {
+                activeSheet = .searchLrcLib
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 28, height: 26)
+            }
+            .accessibilityLabel("Tìm lời trên LRCLIB")
+
+            Text("\(viewModel.lines.count) dòng")
+                .font(.caption2)
+                .foregroundColor(.secondary)
         }
-        .padding(.horizontal)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 5)
     }
 }

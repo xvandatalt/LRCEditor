@@ -23,7 +23,7 @@ struct LRCEditorApp: App {
                 } else {
                     isShowingStandaloneLrc = false
                     Task {
-                        await tagViewModel.loadTracks(urls: [url])
+                        await tagViewModel.loadTracks(urls: [url], alreadyCopied: false)
                     }
                 }
             }

@@ -3,30 +3,26 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Main screen of the app: full-featured Tag Editor (porting Musicolet `Tag2Activity`),
-/// launching `EditorRootView` on demand when the user chooses to edit embedded LRC lyrics
-/// or open a standalone `.lrc` file.
+/// Minimalist main screen of the app: Tag Editor with unified copy-and-export flow
+/// and on-demand LRC Editor. Does NOT observe `audioPlayer` so playback ticks cause
+/// zero background re-renders while editing lyrics.
 struct TagEditorRootView: View {
     @ObservedObject var tagVM: TagEditorViewModel
     @ObservedObject var standaloneLrcVM: LrcEditorViewModel
-    @ObservedObject var audioPlayer: AudioPlayerController
+    let audioPlayer: AudioPlayerController
     @Binding var isShowingStandaloneLrc: Bool
 
     @StateObject private var embeddedLrcVM = LrcEditorViewModel(persistDraftToDefaults: false)
 
-    /// Persisted user preference: open files in-place (`false`, overwrites directly on Save)
-    /// vs open as sandbox copy (`true`, works everywhere including Recents / iCloud / Drive & exports on Save).
-    @AppStorage("tag_editor_open_as_copy") private var openAsCopyMode: Bool = false
-
     private enum PendingDiscardAction {
-        case openSingleAudio(asCopy: Bool)
-        case openBatchAudio(asCopy: Bool)
+        case openSingleAudio
+        case openBatchAudio
         case closeTracks
     }
 
     private enum ActiveSheet: Identifiable {
-        case pickSingleAudio(asCopy: Bool)
-        case pickBatchAudio(asCopy: Bool)
+        case pickSingleAudio
+        case pickBatchAudio
         case pickArtworkFromFiles
         case pickArtworkFromPhotos
         case batchTrackList
@@ -36,8 +32,8 @@ struct TagEditorRootView: View {
 
         var id: String {
             switch self {
-            case .pickSingleAudio(let copy): return "pickSingle_\(copy)"
-            case .pickBatchAudio(let copy): return "pickBatch_\(copy)"
+            case .pickSingleAudio: return "pickSingle"
+            case .pickBatchAudio: return "pickBatch"
             case .pickArtworkFromFiles: return "pickArtFiles"
             case .pickArtworkFromPhotos: return "pickArtPhotos"
             case .batchTrackList: return "batchList"
@@ -67,9 +63,9 @@ struct TagEditorRootView: View {
 
     private var navigationTitleText: String {
         if tagVM.isEmpty {
-            return "Tag & LRC Editor"
+            return ""
         }
-        return tagVM.isBatchMode ? "Sửa \(tagVM.tracks.count) bài hát" : "Chỉnh sửa Tag"
+        return tagVM.isBatchMode ? "Sửa \(tagVM.tracks.count) bài" : "Chỉnh sửa Tag"
     }
 
     var body: some View {
@@ -98,7 +94,7 @@ struct TagEditorRootView: View {
                 ) {
                     discardConfirmButtons
                 } message: {
-                    Text("Nếu rời khỏi bây giờ, các chỉnh sửa tag và lời nhúng chưa lưu sẽ bị mất.")
+                    Text("Nếu rời đi bây giờ, các chỉnh sửa chưa lưu sẽ bị mất.")
                 }
                 .onChange(of: isShowingStandaloneLrc) { shouldShow in
                     if shouldShow {
@@ -133,16 +129,16 @@ struct TagEditorRootView: View {
     @ViewBuilder
     private func sheetContent(for sheet: ActiveSheet) -> some View {
         switch sheet {
-        case .pickSingleAudio(let asCopy):
+        case .pickSingleAudio:
             DocumentOpenPicker(
                 contentTypes: UTType.supportedAudioPickerTypes,
                 allowsMultipleSelection: false,
-                asCopy: asCopy,
+                asCopy: true,
                 onPicked: { urls in
                     activeSheet = nil
                     guard !urls.isEmpty else { return }
                     Task {
-                        await tagVM.loadTracks(urls: urls, isCopiedImport: asCopy)
+                        await tagVM.loadTracks(urls: urls, alreadyCopied: true)
                     }
                 },
                 onCancel: {
@@ -151,16 +147,16 @@ struct TagEditorRootView: View {
             )
             .ignoresSafeArea()
 
-        case .pickBatchAudio(let asCopy):
+        case .pickBatchAudio:
             DocumentOpenPicker(
                 contentTypes: UTType.supportedAudioPickerTypes,
                 allowsMultipleSelection: true,
-                asCopy: asCopy,
+                asCopy: true,
                 onPicked: { urls in
                     activeSheet = nil
                     guard !urls.isEmpty else { return }
                     Task {
-                        await tagVM.loadTracks(urls: urls, isCopiedImport: asCopy)
+                        await tagVM.loadTracks(urls: urls, alreadyCopied: true)
                     }
                 },
                 onCancel: {
@@ -214,9 +210,9 @@ struct TagEditorRootView: View {
                     activeSheet = nil
                     tagVM.cleanupPendingExport()
                     if exportedURLs.count == 1, let first = exportedURLs.first {
-                        tagVM.showBanner("Đã lưu tệp tại \(first.lastPathComponent)")
+                        tagVM.showBanner("Đã lưu \(first.lastPathComponent)")
                     } else if exportedURLs.count > 1 {
-                        tagVM.showBanner("Đã lưu \(exportedURLs.count) tệp nhạc đã cập nhật")
+                        tagVM.showBanner("Đã lưu \(exportedURLs.count) tệp nhạc")
                     }
                 },
                 onCancel: {
@@ -295,8 +291,8 @@ struct TagEditorRootView: View {
             onSelectLyrics: { lyrics, isSynced, sourceTrack in
                 activeSheet = nil
                 tagVM.applyLyricsFromEditor(lyrics)
-                let kind = isSynced ? "đồng bộ LRC" : "thô"
-                tagVM.showBanner("Đã tải lời \(kind) từ LRCLIB (\(sourceTrack.displayTrackName)) — bấm Lưu để ghi vào tệp")
+                let kind = isSynced ? "LRC đồng bộ" : "lời thô"
+                tagVM.showBanner("Đã tải \(kind) (\(sourceTrack.displayTrackName)) — bấm Lưu để xuất tệp")
             },
             onDismiss: {
                 activeSheet = nil
@@ -312,7 +308,7 @@ struct TagEditorRootView: View {
                 viewModel: embeddedLrcVM,
                 audioPlayer: audioPlayer,
                 embeddedTrackName: tagVM.isBatchMode
-                    ? "\(tagVM.tracks.count) bài hát (mẫu: \(tagVM.primaryTrack?.fileName ?? ""))"
+                    ? "\(tagVM.tracks.count) bài (\(tagVM.primaryTrack?.fileName ?? ""))"
                     : tagVM.primaryTrack?.fileName,
                 onApplyEmbeddedLyrics: { updatedLyrics in
                     tagVM.applyLyricsFromEditor(updatedLyrics)
@@ -342,41 +338,37 @@ struct TagEditorRootView: View {
         if !tagVM.isEmpty {
             Menu {
                 Button {
-                    requestOrPerform(.openSingleAudio(asCopy: openAsCopyMode))
+                    requestOrPerform(.openSingleAudio)
                 } label: {
-                    Label("Mở 1 bài hát khác...", systemImage: "music.note")
+                    Label("Mở bài hát khác", systemImage: "music.note")
                 }
 
                 Button {
-                    requestOrPerform(.openBatchAudio(asCopy: openAsCopyMode))
+                    requestOrPerform(.openBatchAudio)
                 } label: {
-                    Label("Mở nhiều bài (Hàng loạt)...", systemImage: "square.stack.3d.up")
-                }
-
-                Button {
-                    requestOrPerform(.openSingleAudio(asCopy: true))
-                } label: {
-                    Label("Mở bản sao (iCloud / Drive / Gần đây)...", systemImage: "doc.on.doc")
+                    Label("Mở nhiều bài", systemImage: "square.stack.3d.up")
                 }
 
                 if tagVM.isBatchMode {
                     Button {
                         activeSheet = .batchTrackList
                     } label: {
-                        Label("Xem danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
+                        Label("Danh sách \(tagVM.tracks.count) bài", systemImage: "list.bullet")
                     }
                 }
+
+                Divider()
 
                 Button {
                     activeSheet = .searchOnlineMetadata(artworkFocus: false)
                 } label: {
-                    Label("Tìm ảnh bìa & Metadata online...", systemImage: "magnifyingglass")
+                    Label("Tìm ảnh & Metadata online", systemImage: "magnifyingglass")
                 }
 
                 Button {
                     isShowingStandaloneLrc = true
                 } label: {
-                    Label("Mở trình sửa tệp .LRC rời", systemImage: "doc.text")
+                    Label("Sửa tệp .LRC rời", systemImage: "doc.text")
                 }
 
                 Divider()
@@ -384,7 +376,7 @@ struct TagEditorRootView: View {
                 Button {
                     tagVM.revertAllChanges()
                 } label: {
-                    Label("Hoàn tác tất cả thay đổi", systemImage: "arrow.uturn.backward")
+                    Label("Hoàn tác thay đổi", systemImage: "arrow.uturn.backward")
                 }
                 .disabled(!tagVM.hasUnsavedChanges)
 
@@ -411,12 +403,6 @@ struct TagEditorRootView: View {
                     .font(.body.weight(.semibold))
             }
             .disabled(!tagVM.hasUnsavedChanges || tagVM.isBusy)
-        } else {
-            Button {
-                isShowingStandaloneLrc = true
-            } label: {
-                Label("LRC rời", systemImage: "doc.text")
-            }
         }
     }
 
@@ -442,7 +428,7 @@ struct TagEditorRootView: View {
                 }
                 .padding(.vertical, 2)
             }
-            .navigationTitle("Danh sách bài hát (\(tagVM.tracks.count))")
+            .navigationTitle("Danh sách (\(tagVM.tracks.count) bài)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -467,7 +453,7 @@ struct TagEditorRootView: View {
                 }
             }
         }
-        Button("Bỏ qua thay đổi", role: .destructive) {
+        Button("Bỏ qua", role: .destructive) {
             if let action = pendingDiscardAction {
                 pendingDiscardAction = nil
                 performDiscardAction(action)
@@ -478,150 +464,87 @@ struct TagEditorRootView: View {
         }
     }
 
-    // MARK: - Welcome / Empty Screen
+    // MARK: - Minimalist Welcome Screen (fits cleanly on 1 compact iPhone screen)
 
     private var welcomeView: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                Spacer(minLength: 20)
+        VStack(spacing: 24) {
+            Spacer()
 
+            VStack(spacing: 12) {
                 ZStack {
                     Circle()
                         .fill(Color.accentColor.opacity(0.14))
-                        .frame(width: 92, height: 92)
+                        .frame(width: 76, height: 76)
                     Image(systemName: "tag.fill")
-                        .font(.system(size: 38, weight: .semibold))
+                        .font(.system(size: 32, weight: .semibold))
                         .foregroundColor(.accentColor)
                 }
 
-                VStack(spacing: 8) {
-                    Text("Tag & LRC Editor")
-                        .font(.title2.bold())
-                    Text("Chỉnh sửa thẻ thông tin nhạc, ảnh bìa và lời bài hát đồng bộ LRC ngay trên thiết bị (MP3, FLAC, M4A, OGG, OPUS, WAV, AIFF).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                }
+                Text("Tag & LRC Editor")
+                    .font(.title2.bold())
 
-                if let err = tagVM.errorBanner {
-                    bannerView(text: err, isError: true)
-                }
-
-                // File open mode selector (In-place vs Copy for iCloud / Drive / Recents)
-                VStack(spacing: 6) {
-                    Picker("Chế độ mở tệp", selection: $openAsCopyMode) {
-                        Text("Sửa trực tiếp (Trên iPhone)").tag(false)
-                        Text("Mở bản sao (iCloud / Drive)").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-
-                    Text(
-                        openAsCopyMode
-                            ? "Mở bản sao: luôn chọn được ở mọi thư mục (Gần đây, iCloud, Drive); khi bấm Lưu sẽ chọn nơi xuất tệp."
-                            : "Sửa trực tiếp: ghi đè thẳng lên tệp gốc trong mục Trên iPhone (nếu thư mục bị chặn hãy chuyển sang Mở bản sao)."
-                    )
-                    .font(.caption2)
+                Text("Sửa thẻ nhạc, ảnh bìa & lời đồng bộ LRC")
+                    .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
+            }
+
+            if let err = tagVM.errorBanner {
+                bannerView(text: err, isError: true)
+            }
+
+            VStack(spacing: 10) {
+                Button {
+                    activeSheet = .pickSingleAudio
+                } label: {
+                    Label("Mở bài hát", systemImage: "music.note")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 4)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
 
-                VStack(spacing: 10) {
+                HStack(spacing: 10) {
                     Button {
-                        activeSheet = .pickSingleAudio(asCopy: openAsCopyMode)
+                        activeSheet = .pickBatchAudio
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "music.note")
-                                .font(.headline)
-                            Text("Chọn 1 bài hát (1 chạm mở ngay)")
-                                .font(.headline)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    Button {
-                        activeSheet = .pickBatchAudio(asCopy: openAsCopyMode)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "square.stack.3d.up")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Chọn nhiều bài (Sửa hàng loạt)")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        Label("Nhiều bài", systemImage: "square.stack.3d.up")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
                     }
                     .buttonStyle(.bordered)
 
                     Button {
                         isShowingStandaloneLrc = true
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "doc.text")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Mở trình sửa tệp .LRC rời")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+                        Label("Tệp .LRC", systemImage: "doc.text")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
                     }
                     .buttonStyle(.bordered)
                 }
-                .padding(.horizontal, 4)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    featureRow(
-                        icon: "photo",
-                        title: "Ảnh bìa chuẩn hóa tự động",
-                        detail: "Chuẩn hóa EXIF, tối đa 800×800 px, nén JPEG 90% như Musicolet."
-                    )
-                    featureRow(
-                        icon: "waveform",
-                        title: "Sửa lời nhúng LRC theo yêu cầu",
-                        detail: "Nạp sẵn bài hát & lời nhúng vào trình gắn timestamp khi bạn bấm sửa lời."
-                    )
-                    featureRow(
-                        icon: "square.stack.3d.up",
-                        title: "Chỉnh sửa hàng loạt an toàn",
-                        detail: "Chọn nhiều bài để sửa chung Album, Nghệ sĩ hoặc Ảnh bìa mà không ghi đè trường riêng."
-                    )
-                }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground))
-                .cornerRadius(14)
-                .padding(.top, 4)
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 32)
+
+            Spacer()
+
+            Text("MP3 · FLAC · M4A · OGG · OPUS · WAV · AIFF")
+                .font(.caption2)
+                .foregroundColor(.secondary.opacity(0.75))
+                .padding(.bottom, 12)
         }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
     }
 
-    private func featureRow(icon: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.body.weight(.semibold))
-                .foregroundColor(.accentColor)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-
-    // MARK: - Tag Editor Form Screen
+    // MARK: - Minimalist Tag Editor Form
 
     private var editorFormView: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
                 if let banner = tagVM.statusBanner {
                     bannerView(text: banner, isError: false)
                 }
@@ -629,183 +552,156 @@ struct TagEditorRootView: View {
                     bannerView(text: err, isError: true)
                 }
 
-                // Track header or Batch Mode warning banner
-                trackHeaderCard
-
-                // Album Art Card
+                trackHeaderStrip
                 albumArtCard
-
-                // Prominent CTA to open LRC Editor on demand
                 embeddedLyricsCard
-
-                // 11 Metadata Fields (Musicolet Tag2Activity order)
                 metadataFieldsCard
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
     }
 
-    private var trackHeaderCard: some View {
+    private var trackHeaderStrip: some View {
         Group {
             if tagVM.isBatchMode {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("Đang chỉnh sửa hàng loạt (\(tagVM.tracks.count) bài)", systemImage: "square.stack.3d.up.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.orange)
-                        Spacer()
-                        Button("Danh sách") {
-                            activeSheet = .batchTrackList
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                    Text("Các trường có giá trị khác nhau giữa các bài sẽ để trống (\"Không đổi\"). Chỉ những trường bạn nhập giá trị mới được áp dụng cho tất cả bài hát.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.orange.opacity(0.30), lineWidth: 1)
-                )
-                .cornerRadius(12)
-            } else if let track = tagVM.primaryTrack {
-                HStack(spacing: 10) {
-                    Image(systemName: "music.note")
-                        .foregroundColor(.accentColor)
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(track.fileName)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        HStack(spacing: 8) {
-                            Text(track.formatName)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14))
-                                .foregroundColor(.accentColor)
-                                .cornerRadius(4)
-                            if track.isCopiedImport {
-                                Text("Bản sao")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.purple.opacity(0.14))
-                                    .foregroundColor(.purple)
-                                    .cornerRadius(4)
-                            }
-                            if track.durationMs > 0 {
-                                Text(LrcTimeCodec.formatTime(ms: track.durationMs, isHourLong: track.durationMs >= LrcTimeCodec.hourThresholdMs, twoDigitMinutes: true))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundColor(.secondary)
-                            }
-                            if tagVM.hasUnsavedChanges {
-                                Text("• Chưa lưu")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(.orange)
-                            }
-                        }
+                        Text("Sửa hàng loạt \(tagVM.tracks.count) bài")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Ô trống giữ nguyên giá trị riêng của từng bài")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
                     Spacer()
+                    Button("Danh sách") {
+                        activeSheet = .batchTrackList
+                    }
+                    .font(.caption.weight(.semibold))
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.10))
+                .cornerRadius(11)
+            } else if let track = tagVM.primaryTrack {
+                HStack(spacing: 8) {
+                    Image(systemName: "music.note")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                    Text(track.fileName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if track.durationMs > 0 {
+                        Text("\(track.formatName) · \(LrcTimeCodec.formatTime(ms: track.durationMs, isHourLong: track.durationMs >= LrcTimeCodec.hourThresholdMs, twoDigitMinutes: true))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(track.formatName)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    if tagVM.hasUnsavedChanges {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
                 .background(Color(.secondarySystemGroupedBackground))
-                .cornerRadius(12)
+                .cornerRadius(10)
             }
         }
     }
 
     private var albumArtCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             ZStack {
-                if let artData = tagVM.displayArtworkData, let uiImage = UIImage(data: artData) {
+                if let uiImage = tagVM.cachedDisplayArtworkImage {
                     Image(uiImage: uiImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: 172, height: 172)
+                        .frame(width: 144, height: 144)
                         .clipped()
-                        .cornerRadius(14)
-                        .shadow(color: Color.black.opacity(0.14), radius: 6, x: 0, y: 3)
+                        .cornerRadius(12)
                 } else {
-                    RoundedRectangle(cornerRadius: 14)
+                    RoundedRectangle(cornerRadius: 12)
                         .fill(Color(.tertiarySystemGroupedBackground))
-                        .frame(width: 172, height: 172)
+                        .frame(width: 144, height: 144)
                         .overlay(
-                            VStack(spacing: 8) {
-                                Image(systemName: "music.note")
-                                    .font(.system(size: 42))
-                                    .foregroundColor(.secondary)
-                                Text("Chưa có ảnh bìa")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
+                            Image(systemName: "music.note")
+                                .font(.system(size: 36))
+                                .foregroundColor(.secondary)
                         )
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Menu {
                     Button {
                         activeSheet = .searchOnlineMetadata(artworkFocus: true)
                     } label: {
-                        Label("Tìm ảnh bìa online (iTunes / Deezer)", systemImage: "magnifyingglass")
+                        Label("Tìm online (iTunes / Deezer)", systemImage: "magnifyingglass")
                     }
                     Button {
                         activeSheet = .pickArtworkFromPhotos
                     } label: {
-                        Label("Chọn từ Thư viện Ảnh", systemImage: "photo.on.rectangle")
+                        Label("Thư viện Ảnh", systemImage: "photo.on.rectangle")
                     }
                     Button {
                         activeSheet = .pickArtworkFromFiles
                     } label: {
-                        Label("Chọn tệp ảnh từ Files", systemImage: "folder")
+                        Label("Chọn từ Files", systemImage: "folder")
                     }
                 } label: {
                     Label("Đổi ảnh", systemImage: "photo")
-                        .font(.subheadline.weight(.medium))
+                        .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(Color.accentColor.opacity(0.14))
                         .foregroundColor(.accentColor)
-                        .cornerRadius(9)
+                        .cornerRadius(8)
                 }
 
                 Button(role: .destructive) {
                     tagVM.removeArtwork()
                 } label: {
-                    Label("Xóa ảnh", systemImage: "trash")
-                        .font(.subheadline.weight(.medium))
+                    Label("Xóa", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(tagVM.artworkState == .removed || (!tagVM.hasOriginalArtwork && tagVM.artworkState == .unchanged))
 
                 if tagVM.canRevertArtwork {
                     Button {
                         tagVM.revertArtwork()
                     } label: {
-                        Label("Hoàn tác", systemImage: "arrow.uturn.backward")
-                            .font(.subheadline.weight(.medium))
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
 
             if let caption = tagVM.artworkStatusCaption {
                 Text(caption)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundColor(tagVM.artworkState == .removed ? .red : .secondary)
                     .multilineTextAlignment(.center)
             }
         }
-        .padding(16)
+        .padding(.vertical, 14)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)
         .background(Color(.secondarySystemGroupedBackground))
-        .cornerRadius(14)
+        .cornerRadius(12)
     }
 
     private var embeddedLyricsCard: some View {
@@ -813,26 +709,22 @@ struct TagEditorRootView: View {
             Button {
                 openEmbeddedLrcEditor()
             } label: {
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color.accentColor.opacity(0.15))
-                            .frame(width: 44, height: 44)
-                        Image(systemName: "waveform")
-                            .font(.title3.weight(.semibold))
-                            .foregroundColor(.accentColor)
-                    }
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                        .frame(width: 34, height: 34)
+                        .background(Color.accentColor.opacity(0.14))
+                        .cornerRadius(8)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Chỉnh sửa Lời bài hát nhúng (LRC)")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Lời bài hát (LRC)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.primary)
-
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(tagVM.embeddedLyricsSummary.badgeText)
                                 .font(.caption)
                                 .foregroundColor(tagVM.embeddedLyricsSummary.isSynced ? .green : .secondary)
-
                             if tagVM.lyricsEditedInSession {
                                 Text("• Đã sửa")
                                     .font(.caption.weight(.semibold))
@@ -844,159 +736,99 @@ struct TagEditorRootView: View {
                     Spacer()
 
                     Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundColor(.secondary)
                 }
-                .padding(14)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
             }
             .buttonStyle(.plain)
 
             Divider()
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
 
             Button {
                 activeSheet = .searchLrcLib
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Tìm & tải lời từ LRCLIB")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.caption.weight(.semibold))
+                    Text("Tải lời từ LRCLIB")
+                        .font(.caption.weight(.semibold))
                     Spacer()
-                    Text("lrclib.net")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
                 }
                 .foregroundColor(.accentColor)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             }
             .buttonStyle(.plain)
         }
         .background(Color(.secondarySystemGroupedBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.accentColor.opacity(0.28), lineWidth: 1)
-        )
-        .cornerRadius(14)
+        .cornerRadius(12)
     }
 
     private var metadataFieldsCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("Thông tin Metadata")
-                    .font(.headline)
+                Text("Metadata")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.secondary)
                 Spacer()
                 Button {
                     activeSheet = .searchOnlineMetadata(artworkFocus: false)
                 } label: {
                     Label("Tìm online", systemImage: "magnifyingglass")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
                         .background(Color.accentColor.opacity(0.14))
                         .foregroundColor(.accentColor)
-                        .cornerRadius(8)
+                        .cornerRadius(7)
                 }
             }
 
-            tagTextField(
-                label: "Tiêu đề (Title)",
-                key: .title,
-                text: $tagVM.draftFields.title,
-                defaultPlaceholder: "Nhập tiêu đề bài hát"
-            )
-            tagTextField(
-                label: "Album",
-                key: .album,
-                text: $tagVM.draftFields.album,
-                defaultPlaceholder: "Nhập tên album"
-            )
-            tagTextField(
-                label: "Nghệ sĩ (Artist)",
-                key: .artist,
-                text: $tagVM.draftFields.artist,
-                defaultPlaceholder: "Nhập tên nghệ sĩ"
-            )
-            tagTextField(
-                label: "Nghệ sĩ Album (Album Artist)",
-                key: .albumArtist,
-                text: $tagVM.draftFields.albumArtist,
-                defaultPlaceholder: "Nhập nghệ sĩ album"
-            )
-            tagTextField(
-                label: "Nhà soạn nhạc (Composer)",
-                key: .composer,
-                text: $tagVM.draftFields.composer,
-                defaultPlaceholder: "Nhập nhà soạn nhạc"
-            )
-            tagTextField(
-                label: "Thể loại (Genre)",
-                key: .genre,
-                text: $tagVM.draftFields.genre,
-                defaultPlaceholder: "Ví dụ: Pop, Ballad, Rock"
-            )
-            tagTextField(
-                label: "Tác giả lời (Lyricist)",
-                key: .lyricist,
-                text: $tagVM.draftFields.lyricist,
-                defaultPlaceholder: "Nhập tác giả lời bài hát"
-            )
+            tagTextField(label: "Tiêu đề", key: .title, text: $tagVM.draftFields.title, defaultPlaceholder: "Tên bài hát")
+            tagTextField(label: "Nghệ sĩ", key: .artist, text: $tagVM.draftFields.artist, defaultPlaceholder: "Tên nghệ sĩ")
+            tagTextField(label: "Album", key: .album, text: $tagVM.draftFields.album, defaultPlaceholder: "Tên album")
+            tagTextField(label: "Nghệ sĩ Album", key: .albumArtist, text: $tagVM.draftFields.albumArtist, defaultPlaceholder: "Nghệ sĩ album")
+            tagTextField(label: "Thể loại", key: .genre, text: $tagVM.draftFields.genre, defaultPlaceholder: "Pop, Ballad, Rock...")
+            tagTextField(label: "Nhà soạn nhạc", key: .composer, text: $tagVM.draftFields.composer, defaultPlaceholder: "Nhà soạn nhạc")
+            tagTextField(label: "Tác giả lời", key: .lyricist, text: $tagVM.draftFields.lyricist, defaultPlaceholder: "Tác giả lời")
 
-            // Numeric row: Track No, Disc No, Year
-            HStack(spacing: 10) {
-                tagTextField(
-                    label: "Số bài (Track)",
-                    key: .track,
-                    text: $tagVM.draftFields.track,
-                    defaultPlaceholder: "1",
-                    keyboardType: .numbersAndPunctuation
-                )
-                tagTextField(
-                    label: "Số đĩa (Disc)",
-                    key: .disc,
-                    text: $tagVM.draftFields.disc,
-                    defaultPlaceholder: "1",
-                    keyboardType: .numbersAndPunctuation
-                )
-                tagTextField(
-                    label: "Năm (Year)",
-                    key: .year,
-                    text: $tagVM.draftFields.year,
-                    defaultPlaceholder: "2026",
-                    keyboardType: .numberPad
-                )
+            HStack(spacing: 8) {
+                tagTextField(label: "Track", key: .track, text: $tagVM.draftFields.track, defaultPlaceholder: "1", keyboardType: .numbersAndPunctuation)
+                tagTextField(label: "Disc", key: .disc, text: $tagVM.draftFields.disc, defaultPlaceholder: "1", keyboardType: .numbersAndPunctuation)
+                tagTextField(label: "Năm", key: .year, text: $tagVM.draftFields.year, defaultPlaceholder: "2026", keyboardType: .numberPad)
             }
 
-            // Multiline Comment field (iOS 15.0 safe TextEditor)
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Ghi chú (Comment)")
-                    .font(.caption.weight(.semibold))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Ghi chú")
+                    .font(.caption.weight(.medium))
                     .foregroundColor(.secondary)
 
                 ZStack(alignment: .topLeading) {
                     if tagVM.draftFields.comment.isEmpty {
-                        Text(tagVM.placeholder(for: .comment, defaultPlaceholder: "Nhập ghi chú (hỗ trợ nhiều dòng)..."))
-                            .font(.body)
+                        Text(tagVM.placeholder(for: .comment, defaultPlaceholder: "Ghi chú..."))
+                            .font(.subheadline)
                             .foregroundColor(Color(.placeholderText))
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 9)
                             .allowsHitTesting(false)
                     }
 
                     TextEditor(text: $tagVM.draftFields.comment)
-                        .font(.body)
-                        .frame(minHeight: 84)
+                        .font(.subheadline)
+                        .frame(minHeight: 72)
                         .padding(4)
                         .modifier(HideScrollBackgroundIfAvailable())
                 }
                 .background(Color(.tertiarySystemGroupedBackground))
-                .cornerRadius(9)
+                .cornerRadius(8)
             }
         }
-        .padding(16)
+        .padding(14)
         .background(Color(.secondarySystemGroupedBackground))
-        .cornerRadius(14)
+        .cornerRadius(12)
     }
 
     private func tagTextField(
@@ -1006,63 +838,47 @@ struct TagEditorRootView: View {
         defaultPlaceholder: String,
         keyboardType: UIKeyboardType = .default
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(label)
-                .font(.caption.weight(.semibold))
+                .font(.caption.weight(.medium))
                 .foregroundColor(.secondary)
 
             TextField(
                 tagVM.placeholder(for: key, defaultPlaceholder: defaultPlaceholder),
                 text: text
             )
+            .font(.subheadline)
             .keyboardType(keyboardType)
             .textInputAutocapitalization(.sentences)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .background(Color(.tertiarySystemGroupedBackground))
-            .cornerRadius(9)
+            .cornerRadius(8)
         }
     }
 
     private func bannerView(text: String, isError: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                Text(text)
-                    .font(.caption.weight(.medium))
-                Spacer()
-                Button {
-                    if isError {
-                        tagVM.errorBanner = nil
-                    } else {
-                        tagVM.statusBanner = nil
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                }
-            }
-
-            if isError && !openAsCopyMode && tagVM.isEmpty {
-                Button {
-                    openAsCopyMode = true
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+            Text(text)
+                .font(.caption.weight(.medium))
+            Spacer()
+            Button {
+                if isError {
                     tagVM.errorBanner = nil
-                    activeSheet = .pickSingleAudio(asCopy: true)
-                } label: {
-                    Text("Thử mở bằng chế độ Bản sao (iCloud / Drive)")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.22))
-                        .cornerRadius(7)
+                } else {
+                    tagVM.statusBanner = nil
                 }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
             }
         }
         .foregroundColor(.white)
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(isError ? Color.red.opacity(0.90) : Color.accentColor)
-        .cornerRadius(10)
+        .cornerRadius(9)
     }
 
     private var busyOverlay: some View {
@@ -1121,10 +937,10 @@ struct TagEditorRootView: View {
 
     private func performDiscardAction(_ action: PendingDiscardAction) {
         switch action {
-        case .openSingleAudio(let asCopy):
-            activeSheet = .pickSingleAudio(asCopy: asCopy)
-        case .openBatchAudio(let asCopy):
-            activeSheet = .pickBatchAudio(asCopy: asCopy)
+        case .openSingleAudio:
+            activeSheet = .pickSingleAudio
+        case .openBatchAudio:
+            activeSheet = .pickBatchAudio
         case .closeTracks:
             audioPlayer.stopAndRelease()
             tagVM.clearAllTracks()

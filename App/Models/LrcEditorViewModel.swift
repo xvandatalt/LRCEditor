@@ -11,25 +11,40 @@ enum EditorMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .simple: return "Thô (Simple)"
-        case .synced: return "Đồng bộ (Synced)"
+        case .simple: return "Thô"
+        case .synced: return "Đồng bộ"
         case .preview: return "Xem trước"
         }
     }
 }
 
 /// Central editor state machine porting Musicolet's `LyricsEditActivity`
-/// plus Preview (`LyricsView`), Undo/Redo, global offset shifting, and autosave draft.
+/// plus Preview (`LyricsView`), Undo/Redo, global offset shifting, cached indices,
+/// and debounced autosave draft (zero hot-path serialization while stamping).
 @MainActor
 final class LrcEditorViewModel: ObservableObject {
     @Published var mode: EditorMode = .simple
     @Published var rawText: String = "" {
-        didSet { persistDraft() }
+        didSet {
+            if mode == .simple {
+                scheduleDraftPersist()
+            }
+        }
     }
     @Published var lines: [LrcLine] = []
     @Published var metadata: LrcMetadata = LrcMetadata()
     @Published var currentFileName: String? = nil
     @Published var statusBanner: String? = nil
+
+    /// Monotonically incremented whenever `lines` mutates so cached indices refresh cleanly.
+    @Published private(set) var linesVersion: Int = 0
+
+    /// Cached index for O(log N) active-line lookup in Synced mode (rebuilt ONLY on line edits).
+    private(set) var cachedSyncedIndex: LyricsIndex = LyricsIndex(lines: [])
+
+    /// Cached merged index for Preview mode (rebuilt lazily ONLY when entering Preview or lines change).
+    private var cachedPreviewIndexStorage: LyricsIndex? = nil
+    private var cachedPreviewVersion: Int = -1
 
     // User-configurable preferences (persisted in UserDefaults)
     @Published var reactionCompensationMs: Int64 {
@@ -57,6 +72,7 @@ final class LrcEditorViewModel: ObservableObject {
     @Published var selectedPreviewIndices: Set<Int> = []
 
     private let persistDraftToDefaults: Bool
+    private var draftSaveTask: Task<Void, Never>? = nil
 
     private enum Keys {
         static let draftText = "lrc_editor_draft_text"
@@ -81,6 +97,19 @@ final class LrcEditorViewModel: ObservableObject {
         }
     }
 
+    /// Returns a cached `LyricsIndex` for Preview mode (`mergeSameTimestamp = true`).
+    /// Rebuilt ONLY when `linesVersion` advances — never on 250ms audio ticks.
+    var cachedPreviewIndex: LyricsIndex {
+        if let existing = cachedPreviewIndexStorage, cachedPreviewVersion == linesVersion {
+            return existing
+        }
+        let merged = LrcParser.parse(exportString(), mergeSameTimestamp: true)
+        let built = LyricsIndex(lines: merged.lines)
+        cachedPreviewIndexStorage = built
+        cachedPreviewVersion = linesVersion
+        return built
+    }
+
     /// Loads embedded lyrics handed off from Tag Editor (`Tag2Activity` -> `LyricsEditActivity` flow).
     func loadEmbeddedLyrics(
         _ text: String,
@@ -101,14 +130,14 @@ final class LrcEditorViewModel: ObservableObject {
         }
     }
 
-    /// Loads raw LRC text (from file import, paste, or draft) and optionally auto-selects mode
-    /// matching Musicolet's `LyricsEditActivity.onCreate` rule.
+    /// Loads raw LRC text (from file import, paste, LRCLIB, or draft) and optionally auto-selects mode.
     func loadRawLyricsText(_ text: String, fileName: String?, autoSelectMode: Bool = true) {
         rawText = text
         currentFileName = fileName
         let parsed = LrcParser.parse(text, mergeSameTimestamp: false)
         metadata = parsed.metadata
         lines = parsed.lines
+        rebuildSyncedIndex()
         clearUndoHistory()
         selectedPreviewIndices.removeAll()
         isABSelectionMode = false
@@ -116,9 +145,10 @@ final class LrcEditorViewModel: ObservableObject {
         if autoSelectMode {
             mode = parsed.hasSyncedContent ? .synced : .simple
         }
+        scheduleDraftPersist()
     }
 
-    /// Loads an `.lrc` / `.txt` file from a security-scoped URL with BOM detection (`q3.a`).
+    /// Loads an `.lrc` / `.txt` file from a URL with BOM detection (`q3.a`).
     func importLyricsFile(from url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
@@ -134,18 +164,17 @@ final class LrcEditorViewModel: ObservableObject {
         }
     }
 
-    /// Switches between `.simple`, `.synced`, and `.preview`, keeping `rawText` and `lines` synchronized
-    /// (mirrors Musicolet's `p4.a` & `K0()`).
+    /// Switches between `.simple`, `.synced`, and `.preview`, keeping `rawText` and `lines` synchronized.
     func switchMode(to newMode: EditorMode) {
         guard newMode != mode else { return }
 
         if mode == .simple {
             let parsed = LrcParser.parse(rawText, mergeSameTimestamp: false)
-            // Preserve user-edited metadata if rawText didn't overwrite them
             if !parsed.metadata.isEmpty {
                 metadata = parsed.metadata
             }
             lines = parsed.lines
+            rebuildSyncedIndex()
             clearUndoHistory()
         } else if newMode == .simple {
             rawText = exportString()
@@ -188,9 +217,7 @@ final class LrcEditorViewModel: ObservableObject {
     }
 
     /// Stamps the line at `index` with the player's current timestamp.
-    /// Ports Musicolet's `y8.d.onClick`:
-    /// - Subtracts `reactionCompensationMs` (default 250ms) when playing, clamped at 0.
-    /// - Returns the `UUID` of the next non-blank line for smooth auto-scroll.
+    /// Zero string serialization on tap — instant response even during active audio playback.
     @discardableResult
     func stampLine(at index: Int, playerTimeMs: Int64, isPlaying: Bool) -> UUID? {
         guard lines.indices.contains(index) else { return nil }
@@ -202,9 +229,8 @@ final class LrcEditorViewModel: ObservableObject {
         }
         lines[index].timeMs = stamped
         lines[index].sortTimeMs = stamped
-        syncDraftFromLines()
+        markLinesMutated()
 
-        // Advance to next non-blank line
         var nextIdx = index + 1
         while nextIdx < lines.count && lines[nextIdx].isBlank {
             nextIdx += 1
@@ -213,8 +239,6 @@ final class LrcEditorViewModel: ObservableObject {
     }
 
     /// Updates a line from the Edit Line Sheet (`d3.S`).
-    /// - Empty `timeText` clears timestamp to `-1`.
-    /// - Multiline `bodyText` containing `\n` splits into multiple lines at `index` sharing the timestamp.
     func updateLine(at index: Int, timeText: String, bodyText: String) -> String? {
         guard lines.indices.contains(index) else { return nil }
 
@@ -246,7 +270,7 @@ final class LrcEditorViewModel: ObservableObject {
             }
             lines.replaceSubrange(index...index, with: replacement)
         }
-        syncDraftFromLines()
+        markLinesMutated()
         return nil
     }
 
@@ -255,7 +279,7 @@ final class LrcEditorViewModel: ObservableObject {
         guard lines.indices.contains(index) else { return }
         pushUndoSnapshot()
         lines.remove(at: index)
-        syncDraftFromLines()
+        markLinesMutated()
     }
 
     /// Inserts a blank untimed line after `index` (or at the end).
@@ -267,7 +291,7 @@ final class LrcEditorViewModel: ObservableObject {
         } else {
             lines.append(newLine)
         }
-        syncDraftFromLines()
+        markLinesMutated()
     }
 
     /// Shifts every timed line by `deltaMs`, clamped at `>= 0`.
@@ -279,7 +303,7 @@ final class LrcEditorViewModel: ObservableObject {
             lines[i].timeMs = shifted
             lines[i].sortTimeMs = shifted
         }
-        syncDraftFromLines()
+        markLinesMutated()
         let sign = deltaMs > 0 ? "+" : ""
         showBanner("Đã dịch toàn bộ timestamp \(sign)\(deltaMs) ms")
     }
@@ -290,7 +314,7 @@ final class LrcEditorViewModel: ObservableObject {
         let serialized = exportString()
         let reparsed = LrcParser.parse(serialized, mergeSameTimestamp: false)
         lines = reparsed.lines
-        syncDraftFromLines()
+        markLinesMutated()
         showBanner("Đã sắp xếp lại dòng theo thời gian")
     }
 
@@ -301,7 +325,7 @@ final class LrcEditorViewModel: ObservableObject {
             lines[i].timeMs = -1
             lines[i].sortTimeMs = -1
         }
-        syncDraftFromLines()
+        markLinesMutated()
         showBanner("Đã xóa toàn bộ mốc thời gian")
     }
 
@@ -312,12 +336,6 @@ final class LrcEditorViewModel: ObservableObject {
         if (metadata.album ?? "").isEmpty, let al = track.album { metadata.album = al }
     }
 
-    /// Builds a `LyricsIndex` for Preview mode (`mergeSameTimestamp = true`).
-    func buildPreviewIndex() -> LyricsIndex {
-        let merged = LrcParser.parse(exportString(), mergeSameTimestamp: true)
-        return LyricsIndex(lines: merged.lines)
-    }
-
     // MARK: - Undo / Redo
 
     func undo() {
@@ -325,7 +343,7 @@ final class LrcEditorViewModel: ObservableObject {
         redoStack.append(lines)
         lines = previous
         refreshUndoFlags()
-        syncDraftFromLines()
+        markLinesMutated()
     }
 
     func redo() {
@@ -333,7 +351,7 @@ final class LrcEditorViewModel: ObservableObject {
         undoStack.append(lines)
         lines = next
         refreshUndoFlags()
-        syncDraftFromLines()
+        markLinesMutated()
     }
 
     private func pushUndoSnapshot() {
@@ -356,18 +374,26 @@ final class LrcEditorViewModel: ObservableObject {
         canRedo = !redoStack.isEmpty
     }
 
-    private func syncDraftFromLines() {
-        let doc = LrcDocument(metadata: metadata, lines: lines)
-        rawText = LrcSerializer.serialize(
-            document: doc,
-            includeMetadata: includeMetadataOnExport,
-            twoDigitMinutes: twoDigitMinutesOnExport
-        )
+    private func markLinesMutated() {
+        rebuildSyncedIndex()
+        scheduleDraftPersist()
     }
 
-    private func persistDraft() {
+    private func rebuildSyncedIndex() {
+        cachedSyncedIndex = LyricsIndex(lines: lines)
+        cachedPreviewIndexStorage = nil
+        linesVersion &+= 1
+    }
+
+    /// Debounces standalone draft persistence by 1.5s so rapid stamping never stalls the main thread.
+    private func scheduleDraftPersist() {
         guard persistDraftToDefaults else { return }
-        UserDefaults.standard.set(rawText, forKey: Keys.draftText)
+        draftSaveTask?.cancel()
+        draftSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            UserDefaults.standard.set(self.exportString(), forKey: Keys.draftText)
+        }
     }
 
     func showBanner(_ message: String) {

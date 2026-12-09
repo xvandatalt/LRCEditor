@@ -496,8 +496,8 @@ private struct LrcLibPreviewSheet: View {
                         onClose()
                     }
                 }
-                if track.hasSyncedLyrics && track.hasPlainLyrics, let plain = track.plainLyrics {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if track.hasSyncedLyrics && track.hasPlainLyrics, let plain = track.plainLyrics {
                         Button("Dùng lời thô") {
                             onApplyPlain(plain)
                         }
